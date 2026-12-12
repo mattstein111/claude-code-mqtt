@@ -1,11 +1,11 @@
 {
   "name": "claude-code-mqtt",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "MQTT channel plugin for Claude Code — cross-session messaging, Home Assistant integration, and IoT bridge",
   "type": "module",
   "bin": "./server.ts",
   "scripts": {
-    "start": "bun run server.ts",
+    "start": "bun install --no-summary && bun server.ts",
     "dev": "bun run --watch server.ts",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit"

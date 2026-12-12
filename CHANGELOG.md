@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.1] - 2026-12-12
+
+### Fixed
+- Server failed to start on a fresh install (`Module not found "./server.ts"`): `.mcp.json` used a relative path, and Claude Code spawns plugin servers in the project directory. Now launches with `bun run --cwd ${CLAUDE_PLUGIN_ROOT} ... start`, the pattern the official Discord plugin uses (#23)
+- `start` script runs `bun install --no-summary` first, so a plugin cache without `node_modules` repairs itself
+- marketplace.json version was stale (0.3.0)
+
 ## [0.4.0] - 2026-04-02
 
 ### Added
