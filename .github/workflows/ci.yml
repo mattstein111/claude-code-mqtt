@@ -23,3 +23,12 @@ jobs:
 
       - name: Type check
         run: bun run typecheck
+
+      - name: Unit tests
+        run: bun test
+
+      - name: MQTT interoperability
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto mosquitto-clients
+          python3 tests/interop.py
