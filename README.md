@@ -2,6 +2,8 @@
 
 MQTT channel plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Bridges MQTT messages directly into Claude Code sessions — enabling cross-session communication, Home Assistant integration, and IoT-triggered workflows.
 
+**Experimental Codex relay** — [Append signed MQTT observations to an existing, idle thread](BRIDGE.md) on a shared Codex App Server. Requires explicit configuration. It cannot wake an idle desktop chat.
+
 ## Why
 
 If you're running multiple Claude Code sessions, they can't talk to each other. If you have Home Assistant, Frigate, or other IoT systems, they can't trigger Claude directly. MQTT solves both — it's the universal pub/sub protocol that every smart home device and automation tool already speaks.
