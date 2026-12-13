@@ -5,8 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [0.5.0] - Unreleased
 
 ### Added
-- Codex MCP inbox mode and an opt-in real-time listener for Claude Code requests and device events (#25).
-- Broker integration tests for both directions of request/reply and listener routing.
+- Codex pull mode with buffered admissions and JSON-line inbox results including request metadata (#25).
 
 ## [0.4.1] - 2026-12-12
 

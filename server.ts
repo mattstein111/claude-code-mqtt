@@ -21,7 +21,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
-import { CodexWorker } from './codex'
+import { bufferForPull, capabilities, formatInbox, parseEnvelope, type BufferedMessage } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
 import { join, dirname } from 'path'
@@ -56,7 +56,6 @@ try {
   }
 } catch {}
 
-const workerMode = process.argv.includes('--codex-worker')
 const pull = process.argv.includes('--codex')
 const BROKER_URL = process.env.MQTT_BROKER_URL ?? 'mqtt://localhost:1883'
 const MQTT_USERNAME = process.env.MQTT_USERNAME
@@ -137,15 +136,6 @@ const sessionConfig = loadSessionConfig()
 
 // ── Message buffer ───────────────────────────────────────────────────────────
 
-interface BufferedMessage {
-  topic: string
-  sender: string
-  content: string
-  timestamp: string
-  correlation_id?: string
-  reply_to?: string
-}
-
 const buffer = new Map<string, BufferedMessage[]>()  // topic → messages
 
 function bufferMessage(msg: BufferedMessage) {
@@ -218,10 +208,7 @@ const pendingRequests = new Map<string, PendingRequest>()
 const mcp = new Server(
   { name: 'mqtt', version: PKG_VERSION },
   {
-    capabilities: {
-      ...(!pull && { experimental: { 'claude/channel': {} } }),
-      tools: {},
-    },
+    capabilities: capabilities(pull),
     instructions: pull ? [
       `You are MQTT session "${SESSION_NAME}". Your inbox is ${topics.inbox()}.`,
       'Admitted and watched messages are buffered. Call inbox to list topics, then inbox with a topic to read.',
@@ -505,7 +492,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           const msgs = buffer.get(topic) ?? []
           if (clear) buffer.delete(topic)
           if (msgs.length === 0) return text(`No buffered messages on ${topic}`)
-          const formatted = msgs.map(m => pull ? JSON.stringify(m) : `[${m.timestamp}] ${m.sender}: ${m.content}`).join('\n')
+          const formatted = formatInbox(msgs, pull)
           return text(`${msgs.length} message(s) on ${topic}:\n${formatted}`)
         }
 
@@ -647,28 +634,6 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 // ── MQTT Client ──────────────────────────────────────────────────────────────
 
-// Worker subscriptions are explicit. Never inherit a broad interactive watch list.
-const workerTopics = new Set((process.env.CODEX_MQTT_TOPICS ?? '').split(',').map(t => t.trim()).filter(Boolean))
-const peers = new Set((process.env.CODEX_MQTT_PEERS ?? '').split(',').map(t => t.trim()).filter(Boolean))
-if (workerMode) {
-  if (!process.env.SESSION_NAME || !workerTopics.size || [...workerTopics].some(t => /[+#]/.test(t))) {
-    throw new Error('Set SESSION_NAME and CODEX_MQTT_TOPICS (comma-separated exact topics)')
-  }
-  sessionConfig.admitted = [...workerTopics]
-  sessionConfig.watched = []
-}
-const worker = workerMode ? new CodexWorker((event, answer) => {
-  const { sender, correlation_id, reply_to } = event
-  if (event.topic === topics.inbox() && peers.has(sender) && /^[a-zA-Z0-9_-]+$/.test(sender)
-    && correlation_id && reply_to === topics.sessionInbox(sender)) {
-    mqttClient.publish(reply_to, JSON.stringify({
-      sender: SESSION_NAME, ts: new Date().toISOString(), correlation_id, content: answer,
-    }), { qos: QOS })
-  } else {
-    console.log(JSON.stringify({ topic: event.topic, answer }))
-  }
-}, log) : undefined
-
 const mqttClient = mqtt.connect(BROKER_URL, {
   clientId: `claude-${SESSION_NAME}-${Date.now()}`,
   clean: true,
@@ -729,29 +694,14 @@ mqttClient.on('reconnect', () => log('Reconnecting...'))
 
 // ── Inbound message handler ─────────────────────────────────────────────────
 
-mqttClient.on('message', async (topic: string, payload: Buffer, packet) => {
-  if (worker && (packet.retain || !workerTopics.has(topic))) return
+mqttClient.on('message', async (topic: string, payload: Buffer) => {
   // Reject oversized payloads
   if (payload.length > MAX_PAYLOAD_BYTES) {
     log(`[dropped] Payload too large (${(payload.length / 1024 / 1024).toFixed(1)}MB) on ${topic}`)
     return
   }
 
-  let sender = 'unknown'
-  let content = ''
-  let correlationId: string | undefined
-  let replyTo: string | undefined
-
-  const raw = payload.toString()
-  try {
-    const msg = JSON.parse(raw)
-    if (typeof msg.sender === 'string') sender = msg.sender
-    content = typeof msg.content === 'string' ? msg.content : raw
-    if (typeof msg.correlation_id === 'string') correlationId = msg.correlation_id
-    if (typeof msg.reply_to === 'string') replyTo = msg.reply_to
-  } catch {
-    content = raw
-  }
+  const { sender, content, correlationId, replyTo } = parseEnvelope(payload.toString())
 
   // Don't echo our own messages
   if (sender === SESSION_NAME) return
@@ -777,18 +727,7 @@ mqttClient.on('message', async (topic: string, payload: Buffer, packet) => {
   if (replyTo) meta.reply_to = replyTo
 
   const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo }
-  if (worker) {
-    if (topic === topics.inbox()) {
-      if (peers.has(sender)) worker.enqueue(message)
-    } else {
-      worker.enqueue({ topic, sender: 'device', content: raw })
-    }
-    return
-  }
-  if (pull && isAdmitted(sender, topic)) {
-    bufferMessage(message)
-    return
-  }
+  if (bufferForPull(pull, isAdmitted(sender, topic), isWatched(sender, topic), message, bufferMessage)) return
 
   // Admitted → push directly into Claude's context
   if (isAdmitted(sender, topic)) {
@@ -820,7 +759,6 @@ mqttClient.on('message', async (topic: string, payload: Buffer, packet) => {
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
 function shutdown() {
-  worker?.stop()
   log('Shutting down...')
   clearInterval(heartbeat)
   clearInterval(bufferSweep)
@@ -851,13 +789,11 @@ process.on('uncaughtException', (e) => {
   log(`Uncaught exception: ${e}`)
   process.exit(1)
 })
-if (!worker) process.stdin.on('end', shutdown)
+process.stdin.on('end', shutdown)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 
 // ── Start ────────────────────────────────────────────────────────────────────
 
-if (!worker) {
-  await mcp.connect(new StdioServerTransport())
-  log(`MCP ready — session "${SESSION_NAME}" (prefix: ${TOPIC_PREFIX})`)
-}
+await mcp.connect(new StdioServerTransport())
+log(`MCP ready — session "${SESSION_NAME}" (prefix: ${TOPIC_PREFIX})`)

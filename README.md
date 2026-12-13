@@ -1,47 +1,6 @@
 # claude-code-mqtt
 
-MQTT plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex](#codex-and-claude-code-together). Bridges MQTT messages directly into Claude Code sessions — enabling cross-session communication, Home Assistant integration, and IoT-triggered workflows.
-
-## Codex and Claude Code together
-
-Use the same broker and topic prefix for both clients. Give each running server a **unique session name**. Keep the existing Claude plugin installation and launch flags. With no extra flags the server still speaks Claude Channels.
-
-### Interactive Codex tools
-
-From a checkout of this repository, with Bun and the Codex CLI on your PATH, run:
-
-```sh
-bun install --frozen-lockfile
-codex mcp add mqtt --env SESSION_NAME=codex-dev -- "$(command -v bun)" "$PWD/server.ts" --codex
-```
-
-Start a new Codex session and ask it to call MQTT `status` to start the connection. Broker settings come from the existing `~/.claude/channels/mqtt/.env` or environment variables. To use another state directory, add `--env MQTT_STATE_DIR=/absolute/path` before `--`. Keep the checkout in place. Remove the integration with `codex mcp remove mqtt`.
-
-All 14 tools are available. In this mode both admitted and watched messages go to the in-memory buffer. Call `inbox` to list topics, then `inbox(topic="claude/sessions/codex-dev/inbox", clear=true)` to read and consume messages. Each JSON line after the header includes the sender and any request metadata. Check the destination before replying with the original `correlation_id` and `reply_to` as the topic. The MCP server must be running when the message arrives. An idle desktop chat will not wake on its own.
-
-- **Codex to Claude** — Ask Codex to call `request(target="claude-dev", text="What changed in the API?", timeout=240)`. Claude needs Channels enabled and should use `reply` with the supplied correlation ID.
-- **Home Assistant** — Ask Codex to `watch` a state topic, then read it with `inbox`. For a device expecting plain text, `publish(topic="home/demo/set", text="ON", raw=true)` sends just the two characters. Use your own configured topics.
-
-### Real-time Codex listener
-
-Run this as a separate foreground process with a signed-in Codex CLI (tested with 0.177.4). Choose a clean working directory without sensitive files or project instructions. Substitute the absolute path to this checkout.
-
-```sh
-SESSION_NAME=codex-worker \
-CODEX_MQTT_TOPICS=claude/sessions/codex-worker/inbox,home/door/event \
-CODEX_MQTT_PEERS=claude-dev \
-bun /absolute/path/to/server.ts --codex-worker
-```
-
-From Claude session `claude-dev`, call `request(target="codex-worker", text="Explain why a retained MQTT message might replay.", timeout=240)`. The listener starts a Codex turn immediately and publishes the final answer to `claude/sessions/claude-dev/inbox` with the same correlation ID. Each peer and each device topic gets a separate conversation. Follow-ups resume that conversation until the listener restarts.
-
-For Home Assistant, publish a non-retained event from an automation with action `mqtt.publish`, topic `home/door/event` and payload `{"state":"open"}`. The listener prints a JSON line containing the topic and answer. Device events and ordinary messages never get automatic MQTT replies. Only requests to the worker inbox from listed peers with a correlation ID and the exact sender inbox as `reply_to` qualify.
-
-- Set exact comma-separated topics and update the inbox path if you change the prefix. The listener ignores interactive admissions and watches, honors saved mutes, and skips retained subscription replays. Without peers, inbox messages are ignored.
-- Restrict publishing with broker ACLs. Sender strings are self-reported. Every accepted event can send data to the model and incur cost. Use low-volume event topics. The worker runs read-only with shell execution disabled and ignores user config. Use the interactive MCP tools for device control.
-- The worker runs one turn at a time with a 180-second timeout. It logs failures and drops new events beyond 16 waiting. Requests can time out while queued. Delivery is best effort, with possible QoS duplicates and no offline queue. Ctrl-C stops the listener and discards queued work. Codex may retain its own thread history.
-
-Run `bun test` and `python3 tests/interop.py` to check the integration. The latter needs Mosquitto 2 and its CLI clients. It uses a loopback broker, temporary state and a simulated Codex executable.
+MQTT channel plugin for [Claude Code](https://docs.anthropic.com/en/docs/claude-code). Bridges MQTT messages directly into Claude Code sessions — enabling cross-session communication, Home Assistant integration, and IoT-triggered workflows.
 
 ## Why
 
@@ -181,6 +140,10 @@ Run from source using the dev channels flag:
 ```bash
 SESSION_NAME=primary claude --dangerously-load-development-channels server:mqtt
 ```
+
+## Codex
+
+See [Codex setup and inbox delivery](docs/codex.md) for the optional pull-based MCP client.
 
 ## Tools
 
