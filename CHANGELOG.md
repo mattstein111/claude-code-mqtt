@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file.
 
 ## [0.5.0] - Unreleased
 
+### Security
+- Upgraded `mqtt` from 5.15.1 to 5.17.0 (#40). It fixes client bugs a malicious or misbehaving broker could trigger: a SUBACK with the wrong number of return codes crashed the process ([GHSA-rj8f-4655-cgg2](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-rj8f-4655-cgg2), high); a duplicate CONNACK reset session state mid-connection ([GHSA-8phv-jwjm-93rr](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-8phv-jwjm-93rr), medium); and after a malformed packet the connection stayed open, so payload bytes could be read as packets ([GHSA-c7vh-4qgc-w67h](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-c7vh-4qgc-w67h), low). The plugin connects with MQTT 3.1.1, so the MQTT 5-only advisories fixed in the same releases don't affect it (#43).
+
 ### Added
 - Codex pull mode with buffered admissions and JSON-line inbox results including request metadata (#25).
 
