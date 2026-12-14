@@ -10,6 +10,10 @@ export interface BufferedMessage {
 export function parseEnvelope(raw: string) {
   let msg
   try { msg = JSON.parse(raw) } catch { /* Plain MQTT payload */ }
+  // Only reserve the exact two-field control envelope emitted by CatchUp.begin.
+  if (typeof msg?.sender === 'string' && typeof msg.sync === 'string'
+    && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(msg.sync)
+    && Object.keys(msg).length === 2) return null
   return {
     sender: typeof msg?.sender === 'string' ? msg.sender : 'unknown',
     content: typeof msg?.content === 'string' ? msg.content : raw,

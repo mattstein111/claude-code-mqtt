@@ -4,7 +4,7 @@ MQTT channel plugin for Claude Code. This is a **public open-source repo** — a
 
 ## What this is
 
-An MCP server (TypeScript/Bun) that bridges MQTT messages into Claude Code sessions via the channel protocol. Single file (`server.ts`).
+An MCP server (TypeScript/Bun) that bridges MQTT messages into Claude Code sessions via the channel protocol. Entry point `server.ts` with shared transport helpers.
 
 ### Core design: three-tier gating
 
@@ -23,10 +23,10 @@ Agents publish a retained status message with a `lastSeen` timestamp updated eve
 
 ## Architecture
 
-- **Single file:** `server.ts` — MCP server + MQTT client + gating logic + tools
+- **Entry point:** `server.ts` — MCP server + MQTT client + gating logic + tools
 - **Runtime:** Bun (not Node)
 - **Protocol:** MCP channel protocol (`notifications/claude/channel`)
-- **State:** `~/.claude/channels/mqtt/sessions/<name>.json` per session
+- **State:** `MQTT_STATE_DIR` defaults to `~/.claude/channels/mqtt`. Session rules live in `sessions/<name>.json` and bounded plaintext SQLite buffers in `inboxes/` for both clients.
 - **Dependencies:** `@modelcontextprotocol/sdk`, `mqtt`
 
 ## Development
@@ -58,8 +58,8 @@ mosquitto_sub -h localhost -t "#" -v
 
 ## Key design decisions
 
-1. **Single file over modular** — the plugin is small enough that splitting it would add complexity without benefit. Revisit if it grows past ~1000 lines.
-2. **Pull over push for buffered messages** — agents should be lean by default. The previous design pushed periodic buffer summaries into context; now agents explicitly pull via `inbox` when they want it.
+1. **Keep the transport small** — keep the server lifecycle and tool wiring in `server.ts`. Shared parsing, routing and storage belong in focused root modules with offline tests. Keep client-specific code in its client directory.
+2. **Pull over push for buffered messages** — keep agents lean by default. They choose when to read stored content. Never flood context with backlog bodies. See the README for delivery and recovery details.
 3. **Retained messages for health** — simpler than request/response health checks. The coordinator just reads timestamps.
 4. **Per-session config** — each session has its own admission/mute/watch lists. A global default can be set but sessions diverge based on their role.
 5. **No auth layer** — MQTT broker handles auth. The plugin trusts whatever the broker allows.
