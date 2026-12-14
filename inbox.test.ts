@@ -118,7 +118,7 @@ test('stalled sync warns once, stays closed and recovers on the current marker',
   const gate = new CatchUp()
   const marker = gate.begin('fixture')
   expect(gate.warn()).toContain('Inbox sync not confirmed')
-  expect(gate.warning).toContain('publish access')
+  expect(gate.warning).toContain('subscribe to and publish')
   expect(gate.warn()).toBeUndefined()
   expect(gate.bufferOnly({ dup: false, retain: false })).toBe(true)
   expect(gate.finish(marker, false)).toBe(0)

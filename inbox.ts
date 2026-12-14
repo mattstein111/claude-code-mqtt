@@ -148,7 +148,8 @@ export class CatchUp {
     const refusal = reasonCode !== undefined && reasonCode >= 128
       ? ` Broker refused the sync publish (PUBACK ${reasonCode}).` : ''
     this.warning = 'Inbox sync not confirmed.' + refusal +
-      ' Live inbox pushes are paused. Messages are being stored. Call inbox and check publish access to your own inbox.'
+      ' Live inbox pushes are paused. Check that this session may subscribe to and publish on its own inbox.' +
+      ' Messages that arrive in the meantime are stored. Call inbox to read them.'
     return this.warning
   }
 
