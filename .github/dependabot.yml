@@ -1,10 +1,17 @@
 version: 2
 updates:
-  - package-ecosystem: npm
+  # bun ecosystem so bun.lock is updated alongside package.json (#34)
+  - package-ecosystem: bun
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      # typescript-eslint pins a supported typescript range — update them together
+      typescript:
+        patterns:
+          - typescript
+          - typescript-eslint
 
   - package-ecosystem: github-actions
     directory: /
