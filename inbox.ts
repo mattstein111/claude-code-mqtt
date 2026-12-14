@@ -13,7 +13,7 @@ export function inboxId(broker: string, topic: string) {
   return 'inbox-' + createHash('sha256').update(identity).digest('hex').slice(0, 17)
 }
 
-export function openInbox(state: string, id: string, limits: Limits) {
+export function openInbox(state: string, id: string, limits: Limits, personalTopic?: string) {
   const dir = join(state, 'inboxes')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
@@ -30,10 +30,19 @@ export function openInbox(state: string, id: string, limits: Limits) {
     CREATE INDEX IF NOT EXISTS by_topic ON messages(topic, id);
     CREATE INDEX IF NOT EXISTS by_time ON messages(received);`)
 
+  // Mark catch-up rows so counts exclude older mail and reflect actual eviction.
+  if (!db.query<{ name: string }, []>('PRAGMA table_info(messages)').all().some(row => row.name === 'batch')) {
+    db.exec('ALTER TABLE messages ADD COLUMN batch TEXT')
+  }
+  function retained(batch: string) {
+    expire()
+    return db.query<{ n: number }, [string]>('SELECT count(*) AS n FROM messages WHERE batch=?').get(batch)!.n
+  }
   function expire() {
     db.run('DELETE FROM messages WHERE received < ?', [Date.now() - limits.bufferMaxAge * 1000])
   }
   function trim(topic: string) {
+    if (topic === personalTopic) return // protected even after restart or the next live message
     db.run(`DELETE FROM messages WHERE topic=? AND id <=
       (SELECT id FROM messages WHERE topic=? ORDER BY id DESC LIMIT 1 OFFSET ?)`,
     [topic, topic, limits.bufferMaxPerTopic])
@@ -43,10 +52,10 @@ export function openInbox(state: string, id: string, limits: Limits) {
     for (const row of db.query<{topic: string}, []>('SELECT DISTINCT topic FROM messages').all()) trim(row.topic)
   })
   prune()
-  const store = db.transaction((msg: BufferedMessage) => {
+  const store = db.transaction((msg: BufferedMessage, batch?: string) => {
     expire()
-    db.run('INSERT INTO messages(topic,sender,received,body) VALUES (?,?,?,?)',
-      [msg.topic, msg.sender, Date.now(), JSON.stringify(msg)])
+    db.run('INSERT INTO messages(topic,sender,received,body,batch) VALUES (?,?,?,?,?)',
+      [msg.topic, msg.sender, Date.now(), JSON.stringify(msg), batch ?? null])
     trim(msg.topic)
     // Bound total rows even when a wildcard matches many different topics.
     db.run('DELETE FROM messages WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET 10000)')
@@ -77,17 +86,21 @@ export function openInbox(state: string, id: string, limits: Limits) {
       if (matches(sender, topic)) db.run('DELETE FROM messages WHERE sender=? AND topic=?', [sender, topic])
     }
   })
-  return { store, read, summary, remove, prune, close: () => db.close() }
+  return { store, read, summary, remove, prune, retained, close: () => db.close() }
 }
 
 // An ordered QoS 1 echo marks the end of broker catch-up. Never open on a timer.
 export class CatchUp {
   private marker: Buffer | undefined
   private count = 0
+  warning?: string
+  batch?: string
 
   begin(sender: string) {
     this.count = 0
-    this.marker = Buffer.from(JSON.stringify({ sender, sync: randomUUID() }))
+    this.warning = undefined
+    this.batch = randomUUID()
+    this.marker = Buffer.from(JSON.stringify({ sender, sync: this.batch }))
     return this.marker
   }
 
@@ -100,8 +113,33 @@ export class CatchUp {
   finish(payload: Buffer, retained: boolean) {
     if (retained || !this.marker?.equals(payload)) return
     this.marker = undefined
+    this.batch = undefined
+    this.warning = undefined
     return this.count
   }
 
-  record() { this.count++ }
+  warn(reasonCode?: number) {
+    if (!this.pending || this.warning) return
+    const refusal = reasonCode !== undefined && reasonCode >= 128
+      ? ` Broker refused the sync publish (PUBACK ${reasonCode}).` : ''
+    this.warning = 'Inbox sync not confirmed.' + refusal +
+      ' Live inbox pushes are paused. Messages are being stored. Call inbox and check publish access to your own inbox.'
+    return this.warning
+  }
+
+  record() { if (this.pending) this.count++ }
+}
+
+export function catchUpNotice(arrived: number, stored: number) {
+  return `Inbox catch-up: ${arrived} arrived, ${stored} stored, ${arrived - stored} dropped or already cleared. Call inbox to review.`
+}
+
+export function routeMessage(input: {
+  muted: boolean, pending: boolean, backlog: boolean, pull: boolean, admitted: boolean, watched: boolean
+}) {
+  if (input.pending) return 'resolve'
+  if (input.muted || !(input.admitted || input.watched)) return 'drop'
+  if (input.backlog) return 'catch-up'
+  if (input.pull || !input.admitted) return 'store'
+  return 'push'
 }

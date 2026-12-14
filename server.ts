@@ -22,9 +22,9 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
-import { CatchUp, inboxId, openInbox } from './inbox'
+import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
 import { parseEnvelope, type BufferedMessage } from './message'
-import { capabilities, formatPullInbox, shouldBufferForPull } from './codex/delivery'
+import { capabilities, formatPullInbox } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
 import { join, dirname } from 'path'
@@ -142,13 +142,16 @@ const sessionConfig = loadSessionConfig()
 // ── Message buffer ───────────────────────────────────────────────────────────
 
 const clientId = inboxId(BROKER_URL, topics.inbox())
-const buffer = openInbox(STATE_DIR, clientId, sessionConfig)
-function bufferMessage(message: BufferedMessage) {
+const buffer = openInbox(STATE_DIR, clientId, sessionConfig, topics.inbox())
+function bufferMessage(message: BufferedMessage, protectAck = false, batch?: string) {
   try {
-    buffer.store(message)
+    buffer.store(message, batch)
   } catch {
-    log('Durable inbox write failed. Stopping before acknowledging delivery.')
-    process.exit(1)
+    if (protectAck) {
+      log('Persistent inbox write failed. Stopping before PUBACK.')
+      process.exit(1)
+    }
+    log('Inbox write failed. Dropping this message and keeping the channel open.')
   }
 }
 
@@ -492,7 +495,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
 
         // Summary view
-        const lines: string[] = []
+        const lines: string[] = catchUp.warning ? [catchUp.warning] : []
         for (const [t, { count, senders }] of buffer.summary()) {
           lines.push(`${t}: ${count} message(s) from ${senders.join(', ')}`)
         }
@@ -605,6 +608,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           session: SESSION_NAME,
           persistentSession: persistent,
           catchingUp: catchUp.pending,
+          syncWarning: catchUp.warning ?? null,
           inboxConnected: (inboxClient ?? mqttClient).connected,
           delivery: pull ? 'inbox' : 'claude',
           version: PKG_VERSION,
@@ -699,6 +703,15 @@ mqttClient.on('message', (topic, payload) => {
 
 if (inboxClient) {
   let generation = 0
+  let lastClose = 0
+  function notify(content: string) {
+    log(content)
+    if (pull) return
+    void mcp.notification({
+      method: 'notifications/claude/channel',
+      params: { content, meta: { source: 'mqtt', topic: topics.inbox() } },
+    }).catch(() => log('Inbox notice unavailable. Check status.'))
+  }
   inboxClient.on('connect', () => {
     const current = ++generation
     const marker = catchUp.begin(SESSION_NAME)
@@ -708,38 +721,41 @@ if (inboxClient) {
         log('Persistent inbox requires QoS 1 subscribe access')
         process.exit(1)
       }
-      inboxClient.publish(topics.inbox(), marker, { qos: 1, retain: false })
-      setTimeout(() => {
-        if (current === generation && catchUp.pending)
-          log('Waiting for inbox sync echo. Check publish ACLs. Messages remain buffered.')
-      }, 15000).unref()
+      const warn = (reasonCode?: number) => {
+        if (current !== generation) return
+        const warning = catchUp.warn(reasonCode)
+        if (warning) notify(warning)
+      }
+      inboxClient.publish(topics.inbox(), marker, { qos: 1, retain: false }, (err, ack) => {
+        if (ack?.cmd === 'puback' && (ack.reasonCode ?? 0) >= 128) warn(ack.reasonCode)
+        else if (err) warn()
+      })
+      setTimeout(warn, 15000).unref()
     })
   })
   inboxClient.on('close', () => {
     generation++
-    if (!stopping) log('Persistent connection closed. Possible client ID takeover: use one process per session name.')
+    const now = Date.now()
+    if (!stopping && now - lastClose < 30000)
+      log('Repeated disconnects. Possible client ID takeover: use one process per session name.')
+    lastClose = now
   })
   inboxClient.on('error', e => log(`Inbox connection error: ${e.message}`))
   inboxClient.on('message', (topic, payload, packet) => {
     if (topic !== topics.inbox()) return
+    const batch = catchUp.batch
     const count = catchUp.finish(payload, packet.retain)
     if (count !== undefined) {
       publishStatus()
-      log(`Inbox synchronized. Buffered ${count} catch-up messages.`)
-      if (count && !pull) {
-        void mcp.notification({
-          method: 'notifications/claude/channel',
-          params: { content: `${count} messages arrived during catch-up. Call inbox to review.`,
-            meta: { source: 'mqtt', topic } },
-        }).catch(() => log('Catch-up notice unavailable. Messages remain in inbox.'))
-      }
+      log('Inbox synchronized.')
+      if (count && batch) notify(catchUpNotice(count, buffer.retained(batch)))
       return
     }
-    void receive(topic, payload, catchUp.bufferOnly(packet))
+    void receive(topic, payload, catchUp.bufferOnly(packet), packet.qos === 1)
   })
 }
 
-async function receive(topic: string, payload: Buffer, backlog = false) {
+async function receive(topic: string, payload: Buffer, backlog = false, protectAck = false) {
   // Reject oversized payloads
   if (payload.length > MAX_PAYLOAD_BYTES) {
     log(`[dropped] Payload too large (${(payload.length / 1024 / 1024).toFixed(1)}MB) on ${topic}`)
@@ -751,18 +767,19 @@ async function receive(topic: string, payload: Buffer, backlog = false) {
   // Don't echo our own messages
   if (sender === SESSION_NAME) return
 
-  // Check if this is a response to a pending request
-  if (correlationId && pendingRequests.has(correlationId)) {
-    const pending = pendingRequests.get(correlationId)!
+  const pending = correlationId ? pendingRequests.get(correlationId) : undefined
+  const route = routeMessage({
+    pending: pending !== undefined, muted: isMuted(sender, topic), backlog, pull,
+    admitted: isAdmitted(sender, topic), watched: isWatched(sender, topic),
+  })
+  if (route === 'resolve' && pending) {
     clearTimeout(pending.timer)
-    pendingRequests.delete(correlationId)
+    pendingRequests.delete(pending.correlationId)
     log(`[response] Received correlated response (${correlationId}) from ${sender}`)
     pending.resolve(content)
     return
   }
-
-  // Muted → silently drop
-  if (isMuted(sender, topic)) return
+  if (route === 'drop') return
 
   const timestamp = new Date().toISOString()
 
@@ -772,43 +789,26 @@ async function receive(topic: string, payload: Buffer, backlog = false) {
   if (replyTo) meta.reply_to = replyTo
 
   const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo }
-  if (backlog) {
-    if (isAdmitted(sender, topic) || isWatched(sender, topic)) {
-      bufferMessage(message)
-      catchUp.record()
-    }
+  if (route === 'catch-up') {
+    catchUp.record()
+    bufferMessage(message, protectAck, catchUp.batch)
     return
   }
-  if (shouldBufferForPull(pull, isAdmitted(sender, topic), isWatched(sender, topic))) {
-    bufferMessage(message)
+  if (route === 'store') {
+    bufferMessage(message, protectAck)
     return
   }
-
-  // Admitted → push directly into Claude's context
-  if (isAdmitted(sender, topic)) {
-    log(`[admitted] ${sender} on ${topic}: ${content.substring(0, 80)}`)
+  if (route === 'push') {
     try {
       await mcp.notification({
         method: 'notifications/claude/channel',
         params: { content, meta },
       })
-      return
-    } catch (e) {
-      log(`Failed to push notification, buffering instead: ${e}`)
+    } catch {
+      log('Channel push failed, buffering instead.')
       bufferMessage(message)
-      return
     }
   }
-
-  // Watched → buffer silently for on-demand reading
-  if (isWatched(sender, topic)) {
-    log(`[watched] ${sender} on ${topic}: ${content.substring(0, 80)}`)
-    bufferMessage(message)
-    return
-  }
-
-  // Not admitted, not watched → discard
-  log(`[discarded] ${sender} on ${topic}`)
 }
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────

@@ -58,8 +58,8 @@ mosquitto_sub -h localhost -t "#" -v
 
 ## Key design decisions
 
-1. **Single file over modular** — the plugin is small enough that splitting it would add complexity without benefit. Revisit if it grows past ~1000 lines.
-2. **Pull over push for buffered messages** — Claude watches and failed pushes, Codex admissions and watches, and offline catch-up use the same durable inbox. With `MQTT_PERSISTENT_SESSION=true`, only the personal inbox is queued at the broker. Buffer until the ordered sync echo, then send Claude at most one count notification. Never push the backlog itself. No independent listener or model runs.
+1. **Keep the transport small** — keep the server lifecycle and tool wiring in `server.ts`. Shared parsing, routing and storage belong in focused root modules with offline tests. Keep client-specific code in its client directory.
+2. **Pull over push for buffered messages** — keep agents lean by default. They choose when to read stored content. Never flood context with backlog bodies. See the README for delivery and recovery details.
 3. **Retained messages for health** — simpler than request/response health checks. The coordinator just reads timestamps.
 4. **Per-session config** — each session has its own admission/mute/watch lists. A global default can be set but sessions diverge based on their role.
 5. **No auth layer** — MQTT broker handles auth. The plugin trusts whatever the broker allows.
