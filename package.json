@@ -24,7 +24,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "mqtt": "^5.15.1"
+    "mqtt": "^5.17.0"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",
