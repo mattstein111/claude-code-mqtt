@@ -21,7 +21,8 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
-import { bufferForPull, capabilities, formatInbox, parseEnvelope, type BufferedMessage } from './codex/delivery'
+import { parseEnvelope, type BufferedMessage } from './message'
+import { capabilities, formatPullInbox, shouldBufferForPull } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
 import { join, dirname } from 'path'
@@ -492,7 +493,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           const msgs = buffer.get(topic) ?? []
           if (clear) buffer.delete(topic)
           if (msgs.length === 0) return text(`No buffered messages on ${topic}`)
-          const formatted = formatInbox(msgs, pull)
+          const formatted = pull
+            ? formatPullInbox(msgs)
+            : msgs.map(m => `[${m.timestamp}] ${m.sender}: ${m.content}`).join('\n')
           return text(`${msgs.length} message(s) on ${topic}:\n${formatted}`)
         }
 
@@ -727,7 +730,10 @@ mqttClient.on('message', async (topic: string, payload: Buffer) => {
   if (replyTo) meta.reply_to = replyTo
 
   const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo }
-  if (bufferForPull(pull, isAdmitted(sender, topic), isWatched(sender, topic), message, bufferMessage)) return
+  if (shouldBufferForPull(pull, isAdmitted(sender, topic), isWatched(sender, topic))) {
+    bufferMessage(message)
+    return
+  }
 
   // Admitted → push directly into Claude's context
   if (isAdmitted(sender, topic)) {
