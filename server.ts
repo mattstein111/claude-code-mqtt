@@ -145,7 +145,9 @@ const clientId = inboxId(BROKER_URL, topics.inbox())
 const buffer = openInbox(STATE_DIR, clientId, sessionConfig, topics.inbox())
 function bufferMessage(message: BufferedMessage, protectAck = false, batch?: string) {
   try {
-    buffer.store(message, batch)
+    if (buffer.store(message, batch)) {
+      log('Personal mail evicted at the 10,000-row limit. Check inbox and status.')
+    }
   } catch {
     if (protectAck) {
       log('Persistent inbox write failed. Stopping before PUBACK.')
@@ -496,6 +498,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
         // Summary view
         const lines: string[] = catchUp.warning ? [catchUp.warning] : []
+        if (buffer.personalEvictions) lines.push(`Personal messages evicted at the global limit this run: ${buffer.personalEvictions}`)
         for (const [t, { count, senders }] of buffer.summary()) {
           lines.push(`${t}: ${count} message(s) from ${senders.join(', ')}`)
         }
@@ -609,7 +612,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           persistentSession: persistent,
           catchingUp: catchUp.pending,
           syncWarning: catchUp.warning ?? null,
-          inboxConnected: (inboxClient ?? mqttClient).connected,
+          inboxConnected: (inboxClient ?? mqttClient).connected && !catchUp.subscriptionDenied,
+          personalEvictions: buffer.personalEvictions,
           delivery: pull ? 'inbox' : 'claude',
           version: PKG_VERSION,
           broker: BROKER_URL,
@@ -718,8 +722,9 @@ if (inboxClient) {
     inboxClient.subscribe(topics.inbox(), { qos: 1 }, (error, granted) => {
       if (current !== generation) return
       if (error || granted?.[0]?.qos !== 1) {
-        log('Persistent inbox requires QoS 1 subscribe access')
-        process.exit(1)
+        const warning = catchUp.denySubscription()
+        if (warning) notify(warning)
+        return
       }
       const warn = (reasonCode?: number) => {
         if (current !== generation) return
@@ -762,15 +767,18 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
     return
   }
 
-  const { sender, content, correlationId, replyTo } = parseEnvelope(payload.toString())
+  const envelope = parseEnvelope(payload.toString())
+  if (!envelope) return
+  const { sender, content, correlationId, replyTo } = envelope
 
   // Don't echo our own messages
   if (sender === SESSION_NAME) return
 
   const pending = correlationId ? pendingRequests.get(correlationId) : undefined
+  const admitted = isAdmitted(sender, topic)
   const route = routeMessage({
     pending: pending !== undefined, muted: isMuted(sender, topic), backlog, pull,
-    admitted: isAdmitted(sender, topic), watched: isWatched(sender, topic),
+    admitted, watched: isWatched(sender, topic),
   })
   if (route === 'resolve' && pending) {
     clearTimeout(pending.timer)
@@ -779,6 +787,8 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
     pending.resolve(content)
     return
   }
+  const label = route === 'drop' ? 'discarded' : route === 'catch-up' ? route : admitted ? 'admitted' : 'watched'
+  log(`[${label}] sender=${JSON.stringify(sender)} topic=${JSON.stringify(topic)}`)
   if (route === 'drop') return
 
   const timestamp = new Date().toISOString()

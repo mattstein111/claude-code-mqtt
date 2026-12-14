@@ -47,19 +47,35 @@ export function openInbox(state: string, id: string, limits: Limits, personalTop
       (SELECT id FROM messages WHERE topic=? ORDER BY id DESC LIMIT 1 OFFSET ?)`,
     [topic, topic, limits.bufferMaxPerTopic])
   }
+  let personalEvictions = 0
+  function enforceLimit() {
+    const excess = db.query<{ n: number }, []>('SELECT count(*) - 10000 AS n FROM messages').get()!.n
+    if (excess <= 0) return 0
+    // Expire the oldest non-personal rows first, even when personal mail is older.
+    const removed = db.run(`DELETE FROM messages WHERE id IN
+      (SELECT id FROM messages WHERE topic IS NOT ? ORDER BY id LIMIT ?)`,
+    [personalTopic ?? null, excess]).changes
+    if (removed === excess) return 0
+    return db.run('DELETE FROM messages WHERE id IN (SELECT id FROM messages ORDER BY id LIMIT ?)',
+      [excess - removed]).changes
+  }
   const prune = db.transaction(() => {
     expire()
     for (const row of db.query<{topic: string}, []>('SELECT DISTINCT topic FROM messages').all()) trim(row.topic)
   })
   prune()
-  const store = db.transaction((msg: BufferedMessage, batch?: string) => {
+  const insert = db.transaction((msg: BufferedMessage, batch?: string) => {
     expire()
     db.run('INSERT INTO messages(topic,sender,received,body,batch) VALUES (?,?,?,?,?)',
       [msg.topic, msg.sender, Date.now(), JSON.stringify(msg), batch ?? null])
     trim(msg.topic)
-    // Bound total rows even when a wildcard matches many different topics.
-    db.run('DELETE FROM messages WHERE id <= (SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET 10000)')
+    return enforceLimit()
   })
+  function store(msg: BufferedMessage, batch?: string) {
+    const lost = insert(msg, batch)
+    personalEvictions += lost
+    return lost
+  }
   const read = db.transaction((topic: string, clear: boolean): BufferedMessage[] => {
     expire()
     const rows = db.query<{body: string}, [string]>('SELECT body FROM messages WHERE topic=? ORDER BY id').all(topic)
@@ -86,17 +102,19 @@ export function openInbox(state: string, id: string, limits: Limits, personalTop
       if (matches(sender, topic)) db.run('DELETE FROM messages WHERE sender=? AND topic=?', [sender, topic])
     }
   })
-  return { store, read, summary, remove, prune, retained, close: () => db.close() }
+  return { store, read, summary, remove, prune, retained, get personalEvictions() { return personalEvictions }, close: () => db.close() }
 }
 
 // An ordered QoS 1 echo marks the end of broker catch-up. Never open on a timer.
 export class CatchUp {
   private marker: Buffer | undefined
   private count = 0
+  subscriptionDenied = false
   warning?: string
   batch?: string
 
   begin(sender: string) {
+    this.subscriptionDenied = false
     this.count = 0
     this.warning = undefined
     this.batch = randomUUID()
@@ -116,6 +134,13 @@ export class CatchUp {
     this.batch = undefined
     this.warning = undefined
     return this.count
+  }
+
+  denySubscription() {
+    if (!this.pending || this.warning) return
+    this.subscriptionDenied = true
+    this.warning = 'Personal inbox subscription failed or QoS 1 was not granted. Check subscribe permissions. Other tools remain available. Retrying on reconnect.'
+    return this.warning
   }
 
   warn(reasonCode?: number) {
