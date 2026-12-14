@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 - Codex pull mode with buffered admissions and JSON-line inbox results including request metadata (#25).
+- Durable SQLite inbox for both clients and optional broker queueing for personal messages with count-only Claude catch-up (#30).
 
 ### Changed
 - Request timeouts now include the correlation ID and reply topic so callers can check the outcome before retrying (#29).

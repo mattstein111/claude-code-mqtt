@@ -25,6 +25,22 @@ Admission, watch, and mute lists persist across session restarts in a JSON confi
 
 **Topic matching:** Patterns support standard MQTT wildcards — `#` for multi-level (e.g., `homeassistant/sensor/#` matches all subtopics) and `+` for single-level (e.g., `homeassistant/+/temperature` matches any device's temperature topic).
 
+## Durable inbox and offline delivery
+
+Both clients use the same local SQLite buffer. Claude reads watched messages, failed channel pushes and offline catch-up through `inbox`. Codex also reads admitted messages there. A live admitted Claude message still goes straight to Channels. Muted and unmatched messages are discarded. Call `inbox` for counts, then read a topic with `inbox(topic="claude/sessions/primary/inbox")`. Pass `clear=true` to consume the returned topic in one transaction.
+
+The plugin stores **plaintext** in `MQTT_STATE_DIR/inboxes/` with a private directory (0700) and database (0600). Each broker, prefix and session name has separate history. Keep the state directory private. Entries expire by local receipt time after `bufferMaxAge` seconds (default 3,600). The newest `bufferMaxPerTopic` entries per topic survive (default 50), up to 10,000 rows total. These limits apply to offline bursts too. A catch-up count can exceed the number still stored. Raise the limits before going offline if needed.
+
+### Optional broker queue
+
+Set `MQTT_PERSISTENT_SESSION=true` in the existing broker environment file and start the session at least once. Use **one process per session name**. Keep the same broker URL, prefix and name on reconnect. Two processes with the same stable client ID can repeatedly disconnect each other. MQTT 3.1.1 cannot distinguish a takeover from every other disconnect, so a repeated connection warning is a reason to check for duplicate processes.
+
+One plugin process opens two connections when enabled. The ordinary clean connection handles publishing and live device subscriptions. Only the exact personal inbox uses the stable connection with `clean: false` and a QoS 1 subscription. The plugin ignores overlapping copies from live wildcards. The inbox subscription is reserved while enabled. `QOS` still controls normal publications and live subscriptions. Publishers must use QoS 1 or 2 for reliable offline queuing. QoS 0 can be lost, and QoS 1 can produce duplicates. Broker queue limits, session expiration and persistence across broker restarts depend on broker configuration. Disabling the setting returns to clean connections. A broker administrator may need to expire the old session separately.
+
+The broker must support ordered delivery and allow the client to subscribe and publish to its own inbox. On each connection the plugin publishes a unique non-retained QoS 1 marker after the inbox subscription is acknowledged. Until that marker returns, eligible personal messages go into storage, including live arrivals racing the backlog. Retained replays and packets flagged as duplicates also use storage. Claude gets at most one count notification per synchronization and no queued message bodies. If the marker is missing, the plugin logs a warning and keeps buffering. Check `status` for `inboxConnected` and `catchingUp`.
+
+No listener service, model or timer wakes an idle chat. Broker queuing preserves eligible messages until the next connection. A Codex session must explicitly check `inbox` and reply within the requesting peer's timeout.
+
 ## Message format
 
 ### Outbound (publish)
@@ -155,7 +171,7 @@ See [Codex setup and inbox delivery](docs/codex.md) for the optional pull-based 
 | `admit` | Allow a sender/topic to flow directly into context (persists) |
 | `mute` | Silently drop messages from a sender/topic (persists) |
 | `watch` | Buffer messages from a topic for on-demand reading |
-| `inbox` | Read buffered messages from watched topics |
+| `inbox` | Read stored messages and offline catch-up |
 | `unadmit` | Remove from admitted list |
 | `unmute` | Remove from muted list |
 | `unwatch` | Stop watching, clear buffer |
@@ -207,6 +223,7 @@ sessions/<name>.json        # Per-session config (auto-created)
 | `MQTT_PASSWORD` | — | Broker auth password |
 | `SESSION_NAME` | `default` | This session's identity |
 | `MQTT_TOPIC_PREFIX` | `claude` | Prefix for all session topics (inbox, status) |
+| `MQTT_PERSISTENT_SESSION` | `false` | Enable broker queueing for the personal inbox only |
 | `QOS` | `1` | MQTT QoS level (0, 1, or 2) |
 | `HEARTBEAT_INTERVAL` | `60` | Seconds between status heartbeats |
 | `MQTT_REQUEST_TIMEOUT` | `120` | Seconds to wait for a correlated response |

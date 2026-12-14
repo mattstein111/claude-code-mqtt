@@ -11,6 +11,7 @@
  *
  * State lives in ~/.claude/channels/mqtt/:
  *   .env            — broker connection
+ *   inboxes/<id>.sqlite — bounded plaintext inbox history
  *   sessions/<name>.json — per-session admissions, mutes, and buffer config
  */
 
@@ -21,6 +22,7 @@ import {
   CallToolRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
+import { CatchUp, inboxId, openInbox } from './inbox'
 import { parseEnvelope, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox, shouldBufferForPull } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
@@ -70,6 +72,8 @@ function safeParseInt(value: string | undefined, fallback: number, min?: number,
   return n
 }
 
+const persistent = process.env.MQTT_PERSISTENT_SESSION === 'true'
+if (persistent && /[+#\0]/.test(TOPIC_PREFIX)) throw Error('Persistent inbox requires an exact topic prefix')
 const QOS = safeParseInt(process.env.QOS, 1, 0, 2) as 0 | 1 | 2
 const HEARTBEAT_INTERVAL = safeParseInt(process.env.HEARTBEAT_INTERVAL, 60, 1) * 1000
 const REQUEST_TIMEOUT = safeParseInt(process.env.MQTT_REQUEST_TIMEOUT, 120, 1) * 1000
@@ -137,26 +141,15 @@ const sessionConfig = loadSessionConfig()
 
 // ── Message buffer ───────────────────────────────────────────────────────────
 
-const buffer = new Map<string, BufferedMessage[]>()  // topic → messages
-
-function bufferMessage(msg: BufferedMessage) {
-  const topic = msg.topic
-  if (!buffer.has(topic)) buffer.set(topic, [])
-  const topicBuf = buffer.get(topic)!
-  topicBuf.push(msg)
-
-  // Enforce max per topic
-  while (topicBuf.length > sessionConfig.bufferMaxPerTopic) {
-    topicBuf.shift()
+const clientId = inboxId(BROKER_URL, topics.inbox())
+const buffer = openInbox(STATE_DIR, clientId, sessionConfig)
+function bufferMessage(message: BufferedMessage) {
+  try {
+    buffer.store(message)
+  } catch {
+    log('Durable inbox write failed. Stopping before acknowledging delivery.')
+    process.exit(1)
   }
-
-  // Enforce max age
-  const cutoff = Date.now() - sessionConfig.bufferMaxAge * 1000
-  while (topicBuf.length > 0 && new Date(topicBuf[0].timestamp).getTime() < cutoff) {
-    topicBuf.shift()
-  }
-
-  if (topicBuf.length === 0) buffer.delete(topic)
 }
 
 function matchesPattern(sender: string, topic: string, pattern: string): boolean {
@@ -226,7 +219,7 @@ const mcp = new Server(
       '  admit — allow a sender or topic to flow directly into context (persists)',
       '  mute — silently drop messages from a sender or topic (persists)',
       '  watch — buffer messages from a topic for on-demand reading (pull model)',
-      '  inbox — read buffered messages from watched topics',
+      '  inbox — read durable messages from watches, catch-up and failed pushes',
       '  config — view or update session settings',
       '  subscribe/unsubscribe — manage broker-level topic subscriptions (admit/watch auto-subscribe)',
       '',
@@ -290,7 +283,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     },
     {
       name: 'inbox',
-      description: pull ? 'List buffered topics or read one topic as JSON lines, including reply metadata.' : 'Read buffered messages from watched topics. Only topics added via "watch" will have messages here.',
+      description: pull ? 'List buffered topics or read one topic as JSON lines, including reply metadata.' : 'Read stored messages, including watched topics, offline catch-up and failed channel pushes.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -487,11 +480,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'inbox': {
         const topic = typeof args.topic === 'string' ? args.topic : undefined
-        const clear = (args.clear as boolean) ?? false
+        const clear = args.clear === true
 
         if (topic) {
-          const msgs = buffer.get(topic) ?? []
-          if (clear) buffer.delete(topic)
+          const msgs = buffer.read(topic, clear)
           if (msgs.length === 0) return text(`No buffered messages on ${topic}`)
           const formatted = pull
             ? formatPullInbox(msgs)
@@ -500,12 +492,11 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         }
 
         // Summary view
-        if (buffer.size === 0) return text('Buffer is empty — no pending messages.')
         const lines: string[] = []
-        for (const [t, msgs] of buffer.entries()) {
-          const senders = [...new Set(msgs.map(m => m.sender))].join(', ')
-          lines.push(`${t}: ${msgs.length} message(s) from ${senders}`)
+        for (const [t, { count, senders }] of buffer.summary()) {
+          lines.push(`${t}: ${count} message(s) from ${senders.join(', ')}`)
         }
+        if (!lines.length) return text('Buffer is empty — no pending messages.')
         return text(`Buffered messages:\n${lines.join('\n')}`)
       }
 
@@ -516,7 +507,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           saveSessionConfig(sessionConfig)
         }
         if (!activeSubscriptions.has(pattern)) {
-          mqttClient.subscribe(pattern, { qos: QOS })
+          subscribeLive(pattern)
           activeSubscriptions.add(pattern)
         }
         return text(`Admitted "${pattern}" — messages will flow directly into context. Persisted.`)
@@ -526,7 +517,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const pattern = requireString('pattern')
         sessionConfig.admitted = sessionConfig.admitted.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
-        if (!sessionConfig.watched.includes(pattern)) {
+        if (!(persistent && pattern === topics.inbox()) && !sessionConfig.watched.includes(pattern)) {
           mqttClient.unsubscribe(pattern)
           activeSubscriptions.delete(pattern)
         }
@@ -557,7 +548,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           saveSessionConfig(sessionConfig)
         }
         if (!activeSubscriptions.has(pattern)) {
-          mqttClient.subscribe(pattern, { qos: QOS })
+          subscribeLive(pattern)
           activeSubscriptions.add(pattern)
         }
         return text(`Watching "${pattern}" — messages will buffer silently. Use inbox to read them.`)
@@ -567,16 +558,12 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const pattern = requireString('pattern')
         sessionConfig.watched = sessionConfig.watched.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
-        if (!sessionConfig.admitted.includes(pattern)) {
+        if (!(persistent && pattern === topics.inbox()) && !sessionConfig.admitted.includes(pattern)) {
           mqttClient.unsubscribe(pattern)
           activeSubscriptions.delete(pattern)
         }
         // Clear buffered messages matching the pattern (by topic or sender)
-        for (const [topic, msgs] of buffer.entries()) {
-          const remaining = msgs.filter(m => !matchesPattern(m.sender, m.topic, pattern))
-          if (remaining.length === 0) buffer.delete(topic)
-          else buffer.set(topic, remaining)
-        }
+        buffer.remove((sender, topic) => matchesPattern(sender, topic, pattern))
         return text(`Stopped watching "${pattern}". Buffer cleared.`)
       }
 
@@ -590,29 +577,35 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           sessionConfig.bufferMaxPerTopic = Math.floor(args.bufferMaxPerTopic)
           changed = true
         }
-        if (changed) saveSessionConfig(sessionConfig)
+        if (changed) {
+          saveSessionConfig(sessionConfig)
+          buffer.prune()
+        }
         return text(JSON.stringify(sessionConfig, null, 2))
       }
 
       case 'subscribe': {
         const topic = requireString('topic')
-        mqttClient.subscribe(topic, { qos: QOS })
+        subscribeLive(topic)
         activeSubscriptions.add(topic)
         return text(`Subscribed to ${topic}. Note: messages will only be delivered if the topic is also admitted or watched.`)
       }
 
       case 'unsubscribe': {
         const topic = requireString('topic')
+        if (persistent && topic === topics.inbox()) return err('Persistent inbox subscription is reserved')
         mqttClient.unsubscribe(topic)
         activeSubscriptions.delete(topic)
         return text(`Unsubscribed from ${topic}`)
       }
 
       case 'status': {
-        const bufferStats: Record<string, number> = {}
-        for (const [t, msgs] of buffer.entries()) bufferStats[t] = msgs.length
+        const bufferStats = Object.fromEntries([...buffer.summary()].map(([t, info]) => [t, info.count]))
         return text(JSON.stringify({
           session: SESSION_NAME,
+          persistentSession: persistent,
+          catchingUp: catchUp.pending,
+          inboxConnected: (inboxClient ?? mqttClient).connected,
           delivery: pull ? 'inbox' : 'claude',
           version: PKG_VERSION,
           broker: BROKER_URL,
@@ -637,11 +630,20 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
 // ── MQTT Client ──────────────────────────────────────────────────────────────
 
+// A clean connection handles all device traffic and publishing. Only the exact
+// personal inbox gets a durable subscription, even if a live wildcard overlaps.
+const catchUp = new CatchUp()
+const credentials = {
+  ...(MQTT_USERNAME && { username: MQTT_USERNAME }),
+  ...(MQTT_PASSWORD && { password: MQTT_PASSWORD }),
+}
+const inboxClient = persistent ? mqtt.connect(BROKER_URL, {
+  ...credentials, clientId, clean: false, resubscribe: false, reconnectPeriod: 5000,
+}) : undefined
 const mqttClient = mqtt.connect(BROKER_URL, {
   clientId: `claude-${SESSION_NAME}-${Date.now()}`,
   clean: true,
-  ...(MQTT_USERNAME && { username: MQTT_USERNAME }),
-  ...(MQTT_PASSWORD && { password: MQTT_PASSWORD }),
+  ...credentials,
   will: {
     topic: topics.status(),
     payload: Buffer.from(JSON.stringify({ status: 'offline', ts: new Date().toISOString() })),
@@ -650,16 +652,25 @@ const mqttClient = mqtt.connect(BROKER_URL, {
   },
 })
 
-log(`Connecting to ${BROKER_URL}...`)
+log('Connecting to broker...')
 
 const startedAt = new Date().toISOString()
 
 function publishStatus() {
+  if (!mqttClient.connected || (inboxClient && !inboxClient.connected)) return
   mqttClient.publish(
     topics.status(),
     JSON.stringify({ status: 'online', lastSeen: new Date().toISOString(), startedAt, session: SESSION_NAME }),
     { qos: 1, retain: true },
   )
+}
+
+function subscribeLive(topic: string) {
+  if (persistent && topic === topics.inbox()) return
+  mqttClient.subscribe(topic, { qos: QOS }, (e) => {
+    if (e) log(`Subscribe error for ${topic}: ${e}`)
+    else log(`Subscribed to ${topic}`)
+  })
 }
 
 mqttClient.on('connect', () => {
@@ -668,36 +679,67 @@ mqttClient.on('connect', () => {
   for (const pattern of [...sessionConfig.admitted, ...sessionConfig.watched]) {
     if (!activeSubscriptions.has(pattern)) activeSubscriptions.add(pattern)
   }
-  for (const topic of activeSubscriptions) {
-    mqttClient.subscribe(topic, { qos: QOS }, (e) => {
-      if (e) log(`Subscribe error for ${topic}: ${e}`)
-      else log(`Subscribed to ${topic}`)
-    })
-  }
+  for (const topic of activeSubscriptions) subscribeLive(topic)
   publishStatus()
 })
 
 // Heartbeat — update lastSeen on retained status message every HEARTBEAT_INTERVAL
 const heartbeat = setInterval(publishStatus, HEARTBEAT_INTERVAL)
 
-// Buffer sweep — prune stale messages every 5 minutes (bufferMessage only prunes on insert)
-const BUFFER_SWEEP_INTERVAL = 5 * 60 * 1000
-const bufferSweep = setInterval(() => {
-  const cutoff = Date.now() - sessionConfig.bufferMaxAge * 1000
-  for (const [topic, msgs] of buffer.entries()) {
-    while (msgs.length > 0 && new Date(msgs[0].timestamp).getTime() < cutoff) {
-      msgs.shift()
-    }
-    if (msgs.length === 0) buffer.delete(topic)
-  }
-}, BUFFER_SWEEP_INTERVAL)
+const bufferSweep = setInterval(buffer.prune, 5 * 60 * 1000)
 
 mqttClient.on('error', (e) => log(`MQTT error: ${e.message}`))
 mqttClient.on('reconnect', () => log('Reconnecting...'))
 
 // ── Inbound message handler ─────────────────────────────────────────────────
 
-mqttClient.on('message', async (topic: string, payload: Buffer) => {
+mqttClient.on('message', (topic, payload) => {
+  if (!persistent || topic !== topics.inbox()) void receive(topic, payload)
+})
+
+if (inboxClient) {
+  let generation = 0
+  inboxClient.on('connect', () => {
+    const current = ++generation
+    const marker = catchUp.begin(SESSION_NAME)
+    inboxClient.subscribe(topics.inbox(), { qos: 1 }, (error, granted) => {
+      if (current !== generation) return
+      if (error || granted?.[0]?.qos !== 1) {
+        log('Persistent inbox requires QoS 1 subscribe access')
+        process.exit(1)
+      }
+      inboxClient.publish(topics.inbox(), marker, { qos: 1, retain: false })
+      setTimeout(() => {
+        if (current === generation && catchUp.pending)
+          log('Waiting for inbox sync echo. Check publish ACLs. Messages remain buffered.')
+      }, 15000).unref()
+    })
+  })
+  inboxClient.on('close', () => {
+    generation++
+    if (!stopping) log('Persistent connection closed. Possible client ID takeover: use one process per session name.')
+  })
+  inboxClient.on('error', e => log(`Inbox connection error: ${e.message}`))
+  inboxClient.on('message', (topic, payload, packet) => {
+    if (topic !== topics.inbox()) return
+    const count = catchUp.finish(payload, packet.retain)
+    if (count !== undefined) {
+      publishStatus()
+      log(`Inbox synchronized. Buffered ${count} catch-up messages.`)
+      if (count && !pull) {
+        void mcp.notification({
+          method: 'notifications/claude/channel',
+          params: { content: `${count} messages arrived during catch-up. Call inbox to review.`,
+            meta: { source: 'mqtt', topic } },
+        }).catch(() => log('Catch-up notice unavailable. Messages remain in inbox.'))
+      }
+      return
+    }
+    void receive(topic, payload, catchUp.bufferOnly(packet))
+  })
+}
+
+async function receive(topic: string, payload: Buffer, backlog = false) {
   // Reject oversized payloads
   if (payload.length > MAX_PAYLOAD_BYTES) {
     log(`[dropped] Payload too large (${(payload.length / 1024 / 1024).toFixed(1)}MB) on ${topic}`)
@@ -730,6 +772,13 @@ mqttClient.on('message', async (topic: string, payload: Buffer) => {
   if (replyTo) meta.reply_to = replyTo
 
   const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo }
+  if (backlog) {
+    if (isAdmitted(sender, topic) || isWatched(sender, topic)) {
+      bufferMessage(message)
+      catchUp.record()
+    }
+    return
+  }
   if (shouldBufferForPull(pull, isAdmitted(sender, topic), isWatched(sender, topic))) {
     bufferMessage(message)
     return
@@ -760,11 +809,15 @@ mqttClient.on('message', async (topic: string, payload: Buffer) => {
 
   // Not admitted, not watched → discard
   log(`[discarded] ${sender} on ${topic}`)
-})
+}
 
 // ── Lifecycle ────────────────────────────────────────────────────────────────
 
+let stopping = false
 function shutdown() {
+  if (stopping) return
+  stopping = true
+  inboxClient?.end(true)
   log('Shutting down...')
   clearInterval(heartbeat)
   clearInterval(bufferSweep)
