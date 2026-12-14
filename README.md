@@ -164,6 +164,8 @@ See [Codex setup and inbox delivery](docs/codex.md) for the optional pull-based 
 | `unsubscribe` | Unsubscribe from a topic |
 | `status` | Show current session state: admitted/watched/muted lists, subscriptions, and buffer stats |
 
+A request timeout reports its correlation ID and reply topic. The peer may have completed the action. Check for matching replies and verify the outcome before retrying.
+
 ## Cross-session messaging
 
 Session A can message session B by publishing to `claude/sessions/B/inbox`. Session B admits session A, and messages flow in real time. They coordinate without human involvement.

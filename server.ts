@@ -468,7 +468,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           const response = await new Promise<string>((resolve, reject) => {
             const timer = setTimeout(() => {
               pendingRequests.delete(correlationId)
-              reject(new Error(`Request to ${target} timed out after ${timeoutSecs}s`))
+              reject(new Error(`Request to ${target} timed out after ${timeoutSecs}s (correlation_id=${correlationId}). Outcome unknown. Check ${topics.inbox()} for updates before retrying.`))
             }, timeoutSecs * 1000)
 
             pendingRequests.set(correlationId, {
