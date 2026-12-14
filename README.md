@@ -141,6 +141,10 @@ Run from source using the dev channels flag:
 SESSION_NAME=primary claude --dangerously-load-development-channels server:mqtt
 ```
 
+## Codex
+
+See [Codex setup and inbox delivery](docs/codex.md) for the optional pull-based MCP client.
+
 ## Tools
 
 | Tool | Description |
