@@ -41,7 +41,9 @@ parse_opts() {
   done
 }
 
-new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1" 2>/dev/null; }
+# named_curve: LibreSSL (macOS /usr/bin/openssl) otherwise writes explicit curve
+# parameters, which Go's x509 (Vault PKI) rejects.
+new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -out "$1" 2>/dev/null; }
 
 # sign_local <ca-dir> <csr> <out-crt> <extensions>
 sign_local() {
