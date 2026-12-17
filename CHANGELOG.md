@@ -2,10 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-17
 
 ### Added
 - Broker-verified senders (#48). Every session receives on `inbox/<sender>` and takes the sender from the topic. With `MQTT_SENDER_TOPICS=true` a session marks messages `verified`, sends on `inbox/<sender>`, matches sender names in admit/watch/mute against verified senders only, and accepts correlated replies only from the verified request target (a timeout says when an unverified reply was dropped). Needs a broker ACL that limits each login to its own name.
+
+### Changed
+- Every session now subscribes to `<prefix>/sessions/<name>/inbox/+` as well as its inbox, even with `MQTT_SENDER_TOPICS` off. Without the flag, messages on that topic take their sender from the topic and carry no `verified` mark. Upgrade note for `MQTT_PERSISTENT_SESSION=true`: if your broker rejects subscriptions it does not allow (rather than filtering on delivery, as Mosquitto does), add a read rule for `inbox/+` before upgrading, or the inbox reports a sync warning (#48).
 
 ## [0.5.0] - 2026-12-17
 
