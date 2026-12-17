@@ -72,10 +72,11 @@ This means you can receive messages from systems that don't know about the envel
 
 The `sender` field in the JSON envelope is a claim: any client that may publish to an inbox can write any name. The broker can vouch for the sender instead:
 
-- Every session subscribes to `<prefix>/sessions/<your session>/inbox/+`, takes the sender from the last topic level, ignores the payload's `sender`, and marks the message `verified="true"`. Messages on the bare inbox arrive with the payload's sender and `verified="false"`, so Home Assistant and other plain clients keep working. Stored messages keep the flag, and `inbox` marks the unverified ones.
+- Every session subscribes to `<prefix>/sessions/<your session>/inbox/+` and takes the sender from the last topic level, ignoring the payload's `sender`.
+- With `MQTT_SENDER_TOPICS=true`, those messages are marked `verified="true"`, and messages on the bare inbox arrive with the payload's sender and `verified="false"`, so Home Assistant and other plain clients keep working. Stored messages keep the flag, and `inbox` marks the unverified ones. Without the flag, no message is marked either way: the flag is your statement that the broker ACL below is in place.
 - With `MQTT_SENDER_TOPICS=true`, `publish`, `reply` and `request` to `<prefix>/sessions/<name>/inbox` go to `<prefix>/sessions/<name>/inbox/<your session>`.
 - With `MQTT_SENDER_TOPICS=true`, sender names in `admit`, `watch` and `mute` match verified senders only. An unverified message is gated on its topic alone: admit or watch the inbox topic to let plain clients in.
-- With `MQTT_SENDER_TOPICS=true`, a correlated reply to `request` is accepted only from the request's target, verified. Others are dropped and logged.
+- With `MQTT_SENDER_TOPICS=true`, a correlated reply to `request` is accepted only from the request's target, verified. Others are dropped and logged. So `request` completes only with peers that also have the flag on: a peer without it replies on the bare inbox, and the timeout error says its unverified reply was dropped.
 
 The flag only means something if the broker stops one login from publishing under another's name. Each session name must equal its broker username, and the ACL must allow writes to `inbox/<sender>` only under the client's own username. For Mosquitto:
 

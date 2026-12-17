@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [0.6.0] - Unreleased
 
 ### Added
-- Broker-verified senders (#48). Every session receives on `inbox/<sender>`, takes the sender from the topic, and marks messages `verified`. With `MQTT_SENDER_TOPICS=true` a session also sends on `inbox/<sender>`, sender names in admit/watch/mute match verified senders only, and correlated replies are accepted only from the verified request target. Needs a broker ACL that limits each login to its own name.
+- Broker-verified senders (#48). Every session receives on `inbox/<sender>` and takes the sender from the topic. With `MQTT_SENDER_TOPICS=true` a session marks messages `verified`, sends on `inbox/<sender>`, matches sender names in admit/watch/mute against verified senders only, and accepts correlated replies only from the verified request target (a timeout says when an unverified reply was dropped). Needs a broker ACL that limits each login to its own name.
 
 ## [0.5.0] - 2026-12-17
 

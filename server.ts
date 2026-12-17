@@ -23,7 +23,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
-import { acceptsReply, addSender, gateSender, parseEnvelope, senderFromTopic, type BufferedMessage } from './message'
+import { acceptsReply, addSender, gateSender, parseEnvelope, requestTimeoutMessage, senderFromTopic, verifiedSender, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
@@ -204,6 +204,7 @@ interface PendingRequest {
   replyTopic: string
   resolve: (response: string) => void
   timer: ReturnType<typeof setTimeout>
+  droppedFrom?: string
 }
 
 const pendingRequests = new Map<string, PendingRequest>()
@@ -221,7 +222,7 @@ const mcp = new Server(
       `Send messages to ${TOPIC_PREFIX}/sessions/<name>/inbox. Use raw=true for device payloads.`,
     ].join(' ') : [
       `You are session "${SESSION_NAME}". Messages from MQTT arrive as <channel source="mqtt" topic="..." sender="..." ts="...">. Only admitted senders/topics reach you directly — everything else is silently discarded.`,
-      'Inbox messages carry verified="true" when the broker vouches for the sender, and verified="false" when the sender is only claimed in the payload.',
+      ...(senderTopics ? ['Inbox messages carry verified="true" when the broker vouches for the sender, and verified="false" when the sender is only claimed in the payload.'] : []),
       '',
       'Message flow: admitted = real-time into context, muted = silently dropped, watched = buffered for on-demand reading, everything else = discarded.',
       '',
@@ -471,8 +472,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         try {
           const response = await new Promise<string>((resolve, reject) => {
             const timer = setTimeout(() => {
+              const dropped = pendingRequests.get(correlationId)?.droppedFrom
               pendingRequests.delete(correlationId)
-              reject(new Error(`Request to ${target} timed out after ${timeoutSecs}s (correlation_id=${correlationId}). Outcome unknown. Check ${topics.inbox()} for updates before retrying.`))
+              reject(new Error(requestTimeoutMessage(target, timeoutSecs, correlationId, topics.inbox(), dropped)))
             }, timeoutSecs * 1000)
 
             pendingRequests.set(correlationId, {
@@ -786,7 +788,7 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
       log(`[dropped] Invalid sender topic ${JSON.stringify(topic)}`)
       return
     }
-    verified = topicSender !== undefined
+    verified = verifiedSender(topicSender, senderTopics)
     if (topicSender) sender = topicSender
     // Gate and store under the personal inbox so admissions and protection are unchanged.
     topic = topics.inbox()
@@ -798,6 +800,7 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
   const pending = correlationId ? pendingRequests.get(correlationId) : undefined
   if (pending && !acceptsReply(pending.target, sender, verified, senderTopics)) {
     log(`[dropped] Reply to ${correlationId} from ${JSON.stringify(sender)} (verified=${verified}), expected ${pending.target}`)
+    if (verified !== true) pending.droppedFrom = sender
     return
   }
   const gate = gateSender(sender, verified, senderTopics)

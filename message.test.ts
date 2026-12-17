@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { acceptsReply, addSender, gateSender, parseEnvelope, senderFromTopic } from './message'
+import { acceptsReply, addSender, gateSender, parseEnvelope, requestTimeoutMessage, senderFromTopic, verifiedSender } from './message'
 
 test('only string fields have envelope semantics', () => {
   const message = { sender: 'peer', content: 'hello', correlation_id: '123', reply_to: 'test/peer' }
@@ -47,4 +47,19 @@ test('with sender topics on, a correlated reply must come verified from the targ
   expect(acceptsReply('peer', 'peer', false, true)).toBe(false)
   expect(acceptsReply('peer', 'other', true, true)).toBe(false)
   expect(acceptsReply('peer', 'other', false, false)).toBe(true)
+})
+
+test('without the flag a sender topic claims nothing', () => {
+  expect(verifiedSender('peer', false)).toBeUndefined()
+  expect(verifiedSender(undefined, false)).toBeUndefined()
+  expect(verifiedSender('peer', true)).toBe(true)
+  expect(verifiedSender(undefined, true)).toBe(false)
+})
+
+test('a request timeout names the unverified reply it dropped', () => {
+  const plain = requestTimeoutMessage('b', 6, 'id', 'claude/sessions/a/inbox')
+  expect(plain).toBe('Request to b timed out after 6s (correlation_id=id). Outcome unknown. Check claude/sessions/a/inbox for updates before retrying.')
+  const dropped = requestTimeoutMessage('b', 6, 'id', 'claude/sessions/a/inbox', 'b')
+  expect(dropped).toContain('An unverified reply from "b" was dropped')
+  expect(dropped).toContain('MQTT_SENDER_TOPICS=true')
 })

@@ -23,6 +23,21 @@ export function gateSender(sender: string, verified: boolean | undefined, sender
   return senderTopics && verified === false ? '' : sender
 }
 
+// MQTT_SENDER_TOPICS is the operator's statement that the broker ACL pins each
+// sender topic to its login. Without it a sender topic proves nothing, so the
+// message makes no claim either way.
+export function verifiedSender(topicSender: string | undefined, senderTopics: boolean) {
+  return senderTopics ? topicSender !== undefined : undefined
+}
+
+export function requestTimeoutMessage(target: string, secs: number, correlationId: string, inbox: string,
+  droppedFrom?: string) {
+  const dropped = droppedFrom === undefined ? '' : ` An unverified reply from ${JSON.stringify(droppedFrom)}`
+    + ' was dropped: request completes only with peers that also run MQTT_SENDER_TOPICS=true.'
+  return `Request to ${target} timed out after ${secs}s (correlation_id=${correlationId}).${dropped}`
+    + ` Outcome unknown. Check ${inbox} for updates before retrying.`
+}
+
 export function acceptsReply(target: string, sender: string, verified: boolean | undefined, senderTopics: boolean) {
   return !senderTopics || (verified === true && sender === target)
 }
