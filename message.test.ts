@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { parseEnvelope } from './message'
+import { addSender, parseEnvelope, senderFromTopic } from './message'
 
 test('only string fields have envelope semantics', () => {
   const message = { sender: 'peer', content: 'hello', correlation_id: '123', reply_to: 'test/peer' }
@@ -15,4 +15,22 @@ test('other sessions ignore sync markers but retain ordinary payloads containing
   expect(parseEnvelope(JSON.stringify(marker))).toBeNull()
   expect(parseEnvelope(JSON.stringify({ ...marker, content: 'actual message' }))?.content).toBe('actual message')
   expect(parseEnvelope('{"sender":"peer","sync":"on"}')?.sender).toBe('peer')
+})
+
+test('sender topics name the sender in the last level only', () => {
+  const inbox = 'claude/sessions/me/inbox'
+  expect(senderFromTopic(inbox, inbox)).toBeUndefined()
+  expect(senderFromTopic(inbox, 'claude/sessions/other/inbox/peer')).toBeUndefined()
+  expect(senderFromTopic(inbox, inbox + '/peer')).toBe('peer')
+  expect(senderFromTopic(inbox, inbox + '/peer/extra')).toBeNull()
+  expect(senderFromTopic(inbox, inbox + '/')).toBeNull()
+})
+
+test('only exact session inboxes gain the sender level', () => {
+  expect(addSender('claude/sessions/peer/inbox', 'claude', 'me')).toBe('claude/sessions/peer/inbox/me')
+  expect(addSender('claude/sessions/peer/inbox/me', 'claude', 'me')).toBe('claude/sessions/peer/inbox/me')
+  expect(addSender('claude/sessions/a/b/inbox', 'claude', 'me')).toBe('claude/sessions/a/b/inbox')
+  expect(addSender('claude/sessions//inbox', 'claude', 'me')).toBe('claude/sessions//inbox')
+  expect(addSender('other/sessions/peer/inbox', 'claude', 'me')).toBe('other/sessions/peer/inbox')
+  expect(addSender('ha/tts/speak', 'claude', 'me')).toBe('ha/tts/speak')
 })

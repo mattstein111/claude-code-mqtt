@@ -23,7 +23,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
-import { parseEnvelope, type BufferedMessage } from './message'
+import { addSender, parseEnvelope, senderFromTopic, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
@@ -73,6 +73,7 @@ function safeParseInt(value: string | undefined, fallback: number, min?: number,
 }
 
 const persistent = process.env.MQTT_PERSISTENT_SESSION === 'true'
+const senderTopics = process.env.MQTT_SENDER_TOPICS === 'true'
 if (persistent && /[+#\0]/.test(TOPIC_PREFIX)) throw Error('Persistent inbox requires an exact topic prefix')
 const QOS = safeParseInt(process.env.QOS, 1, 0, 2) as 0 | 1 | 2
 const HEARTBEAT_INTERVAL = safeParseInt(process.env.HEARTBEAT_INTERVAL, 60, 1) * 1000
@@ -100,6 +101,10 @@ const topics = {
   status: () => `${TOPIC_PREFIX}/sessions/${SESSION_NAME}/status`,
   sessionInbox: (name: string) => `${TOPIC_PREFIX}/sessions/${name}/inbox`,
 }
+const personalFilters = senderTopics ? [topics.inbox(), `${topics.inbox()}/+`] : [topics.inbox()]
+const isPersonal = (topic: string) => topic === topics.inbox()
+  || (senderTopics && topic.startsWith(topics.inbox() + '/'))
+const outbound = (topic: string) => senderTopics ? addSender(topic, TOPIC_PREFIX, SESSION_NAME) : topic
 
 // ── Per-session config (persists across restarts) ────────────────────────────
 
@@ -215,6 +220,7 @@ const mcp = new Server(
       `Send messages to ${TOPIC_PREFIX}/sessions/<name>/inbox. Use raw=true for device payloads.`,
     ].join(' ') : [
       `You are session "${SESSION_NAME}". Messages from MQTT arrive as <channel source="mqtt" topic="..." sender="..." ts="...">. Only admitted senders/topics reach you directly — everything else is silently discarded.`,
+      ...(senderTopics ? ['Inbox messages carry verified="true" when the broker vouches for the sender, and verified="false" when the sender is only claimed in the payload.'] : []),
       '',
       'Message flow: admitted = real-time into context, muted = silently dropped, watched = buffered for on-demand reading, everything else = discarded.',
       '',
@@ -404,9 +410,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }))
 
-const activeSubscriptions = new Set<string>([
-  topics.inbox(),
-])
+const activeSubscriptions = new Set<string>(personalFilters)
 
 mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
@@ -434,8 +438,9 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           content: msg,
           ...(correlationId && { correlation_id: correlationId }),
         })
-        mqttClient.publish(topic, payload, { qos: QOS, retain })
-        return text(`Published to ${topic}${raw ? ' (raw)' : ''}`)
+        const sent = outbound(topic)
+        mqttClient.publish(sent, payload, { qos: QOS, retain })
+        return text(`Published to ${sent}${raw ? ' (raw)' : ''}`)
       }
 
       case 'request': {
@@ -448,7 +453,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const rawTimeout = typeof args.timeout === 'number' ? args.timeout : REQUEST_TIMEOUT / 1000
         const timeoutSecs = Math.max(1, Math.min(rawTimeout, 600))
         const correlationId = randomUUID()
-        const targetTopic = topics.sessionInbox(target)
+        const targetTopic = outbound(topics.sessionInbox(target))
 
         // Publish the request with correlation_id and reply_to
         mqttClient.publish(targetTopic, JSON.stringify({
@@ -492,7 +497,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           if (msgs.length === 0) return text(`No buffered messages on ${topic}`)
           const formatted = pull
             ? formatPullInbox(msgs)
-            : msgs.map(m => `[${m.timestamp}] ${m.sender}: ${m.content}`).join('\n')
+            : msgs.map(m => `[${m.timestamp}] ${m.sender}${m.verified === false ? ' (unverified)' : ''}: ${m.content}`).join('\n')
           return text(`${msgs.length} message(s) on ${topic}:\n${formatted}`)
         }
 
@@ -523,7 +528,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const pattern = requireString('pattern')
         sessionConfig.admitted = sessionConfig.admitted.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
-        if (!(persistent && pattern === topics.inbox()) && !sessionConfig.watched.includes(pattern)) {
+        if (!(persistent && personalFilters.includes(pattern)) && !sessionConfig.watched.includes(pattern)) {
           mqttClient.unsubscribe(pattern)
           activeSubscriptions.delete(pattern)
         }
@@ -564,7 +569,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const pattern = requireString('pattern')
         sessionConfig.watched = sessionConfig.watched.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
-        if (!(persistent && pattern === topics.inbox()) && !sessionConfig.admitted.includes(pattern)) {
+        if (!(persistent && personalFilters.includes(pattern)) && !sessionConfig.admitted.includes(pattern)) {
           mqttClient.unsubscribe(pattern)
           activeSubscriptions.delete(pattern)
         }
@@ -599,7 +604,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
       case 'unsubscribe': {
         const topic = requireString('topic')
-        if (persistent && topic === topics.inbox()) return err('Persistent inbox subscription is reserved')
+        if (persistent && personalFilters.includes(topic)) return err('Persistent inbox subscription is reserved')
         mqttClient.unsubscribe(topic)
         activeSubscriptions.delete(topic)
         return text(`Unsubscribed from ${topic}`)
@@ -610,6 +615,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         return text(JSON.stringify({
           session: SESSION_NAME,
           persistentSession: persistent,
+          senderTopics,
           catchingUp: catchUp.pending,
           syncWarning: catchUp.warning ?? null,
           inboxConnected: (inboxClient ?? mqttClient).connected && !catchUp.subscriptionDenied,
@@ -674,7 +680,7 @@ function publishStatus() {
 }
 
 function subscribeLive(topic: string) {
-  if (persistent && topic === topics.inbox()) return
+  if (persistent && personalFilters.includes(topic)) return
   mqttClient.subscribe(topic, { qos: QOS }, (e) => {
     if (e) log(`Subscribe error for ${topic}: ${e}`)
     else log(`Subscribed to ${topic}`)
@@ -702,7 +708,7 @@ mqttClient.on('reconnect', () => log('Reconnecting...'))
 // ── Inbound message handler ─────────────────────────────────────────────────
 
 mqttClient.on('message', (topic, payload) => {
-  if (!persistent || topic !== topics.inbox()) void receive(topic, payload)
+  if (!persistent || !isPersonal(topic)) void receive(topic, payload)
 })
 
 if (inboxClient) {
@@ -719,9 +725,9 @@ if (inboxClient) {
   inboxClient.on('connect', () => {
     const current = ++generation
     const marker = catchUp.begin(SESSION_NAME)
-    inboxClient.subscribe(topics.inbox(), { qos: 1 }, (error, granted) => {
+    inboxClient.subscribe(personalFilters, { qos: 1 }, (error, granted) => {
       if (current !== generation) return
-      if (error || granted?.[0]?.qos !== 1) {
+      if (error || granted?.length !== personalFilters.length || granted.some(g => g.qos !== 1)) {
         const warning = catchUp.denySubscription()
         if (warning) notify(warning)
         return
@@ -731,7 +737,7 @@ if (inboxClient) {
         const warning = catchUp.warn(reasonCode)
         if (warning) notify(warning)
       }
-      inboxClient.publish(topics.inbox(), marker, { qos: 1, retain: false }, (err, ack) => {
+      inboxClient.publish(outbound(topics.inbox()), marker, { qos: 1, retain: false }, (err, ack) => {
         if (ack?.cmd === 'puback' && (ack.reasonCode ?? 0) >= 128) warn(ack.reasonCode)
         else if (err) warn()
       })
@@ -747,7 +753,7 @@ if (inboxClient) {
   })
   inboxClient.on('error', e => log(`Inbox connection error: ${e.message}`))
   inboxClient.on('message', (topic, payload, packet) => {
-    if (topic !== topics.inbox()) return
+    if (!isPersonal(topic)) return
     const batch = catchUp.batch
     const count = catchUp.finish(payload, packet.retain)
     if (count !== undefined) {
@@ -769,7 +775,20 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
 
   const envelope = parseEnvelope(payload.toString())
   if (!envelope) return
-  const { sender, content, correlationId, replyTo } = envelope
+  const { content, correlationId, replyTo } = envelope
+  let { sender } = envelope
+  let verified: boolean | undefined
+  if (senderTopics && isPersonal(topic)) {
+    const topicSender = senderFromTopic(topics.inbox(), topic)
+    if (topicSender === null) {
+      log(`[dropped] Invalid sender topic ${JSON.stringify(topic)}`)
+      return
+    }
+    verified = topicSender !== undefined
+    if (topicSender) sender = topicSender
+    // Gate and store under the personal inbox so admissions and protection are unchanged.
+    topic = topics.inbox()
+  }
 
   // Don't echo our own messages
   if (sender === SESSION_NAME) return
@@ -797,8 +816,9 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
   const meta: Record<string, string> = { source: 'mqtt', topic, sender, ts: timestamp }
   if (correlationId) meta.correlation_id = correlationId
   if (replyTo) meta.reply_to = replyTo
+  if (verified !== undefined) meta.verified = String(verified)
 
-  const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo }
+  const message = { topic, sender, content, timestamp, correlation_id: correlationId, reply_to: replyTo, verified }
   if (route === 'catch-up') {
     catchUp.record()
     bufferMessage(message, protectAck, catchUp.batch)

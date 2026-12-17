@@ -5,6 +5,21 @@ export interface BufferedMessage {
   timestamp: string
   correlation_id?: string
   reply_to?: string
+  verified?: boolean
+}
+
+// The broker's ACL, not this plugin, makes a sender topic trustworthy: each login
+// may publish only to <inbox>/<its own username>.
+export function senderFromTopic(inbox: string, topic: string) {
+  if (!topic.startsWith(inbox + '/')) return undefined
+  const sender = topic.slice(inbox.length + 1)
+  return /^[a-zA-Z0-9_-]+$/.test(sender) ? sender : null
+}
+
+export function addSender(topic: string, prefix: string, sender: string) {
+  const name = topic.startsWith(prefix + '/sessions/') && topic.endsWith('/inbox')
+    ? topic.slice(prefix.length + 10, -6) : ''
+  return /^[a-zA-Z0-9_-]+$/.test(name) ? `${topic}/${sender}` : topic
 }
 
 export function parseEnvelope(raw: string) {
