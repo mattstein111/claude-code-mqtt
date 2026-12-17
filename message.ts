@@ -5,6 +5,47 @@ export interface BufferedMessage {
   timestamp: string
   correlation_id?: string
   reply_to?: string
+  verified?: boolean
+}
+
+// The broker's ACL, not this plugin, makes a sender topic trustworthy: each login
+// may publish only to <inbox>/<its own username>.
+export function senderFromTopic(inbox: string, topic: string) {
+  if (!topic.startsWith(inbox + '/')) return undefined
+  const sender = topic.slice(inbox.length + 1)
+  return /^[a-zA-Z0-9_-]+$/.test(sender) ? sender : null
+}
+
+// With sender topics on, a name in admit/watch/mute must not match a sender
+// that is only claimed in the payload. An empty name matches no pattern, so
+// unverified messages gate on their topic alone.
+export function gateSender(sender: string, verified: boolean | undefined, senderTopics: boolean) {
+  return senderTopics && verified === false ? '' : sender
+}
+
+// MQTT_SENDER_TOPICS is the operator's statement that the broker ACL pins each
+// sender topic to its login. Without it a sender topic proves nothing, so the
+// message makes no claim either way.
+export function verifiedSender(topicSender: string | undefined, senderTopics: boolean) {
+  return senderTopics ? topicSender !== undefined : undefined
+}
+
+export function requestTimeoutMessage(target: string, secs: number, correlationId: string, inbox: string,
+  droppedFrom?: string) {
+  const dropped = droppedFrom === undefined ? '' : ` An unverified reply from ${JSON.stringify(droppedFrom)}`
+    + ' was dropped: request completes only with peers that also run MQTT_SENDER_TOPICS=true.'
+  return `Request to ${target} timed out after ${secs}s (correlation_id=${correlationId}).${dropped}`
+    + ` Outcome unknown. Check ${inbox} for updates before retrying.`
+}
+
+export function acceptsReply(target: string, sender: string, verified: boolean | undefined, senderTopics: boolean) {
+  return !senderTopics || (verified === true && sender === target)
+}
+
+export function addSender(topic: string, prefix: string, sender: string) {
+  const name = topic.startsWith(prefix + '/sessions/') && topic.endsWith('/inbox')
+    ? topic.slice(prefix.length + 10, -6) : ''
+  return /^[a-zA-Z0-9_-]+$/.test(name) ? `${topic}/${sender}` : topic
 }
 
 export function parseEnvelope(raw: string) {

@@ -68,6 +68,30 @@ The plugin accepts both formats:
 
 This means you can receive messages from systems that don't know about the envelope format (IoT devices, Home Assistant, other MQTT clients).
 
+### Verified senders
+
+The `sender` field in the JSON envelope is a claim: any client that may publish to an inbox can write any name. The broker can vouch for the sender instead:
+
+- Every session subscribes to `<prefix>/sessions/<your session>/inbox/+` and takes the sender from the last topic level, ignoring the payload's `sender`.
+- With `MQTT_SENDER_TOPICS=true`, those messages are marked `verified="true"`, and messages on the bare inbox arrive with the payload's sender and `verified="false"`, so Home Assistant and other plain clients keep working. Stored messages keep the flag, and `inbox` marks the unverified ones. Without the flag, no message is marked either way: the flag is your statement that the broker ACL below is in place.
+- With `MQTT_SENDER_TOPICS=true`, `publish`, `reply` and `request` to `<prefix>/sessions/<name>/inbox` go to `<prefix>/sessions/<name>/inbox/<your session>`.
+- With `MQTT_SENDER_TOPICS=true`, sender names in `admit`, `watch` and `mute` match verified senders only. An unverified message is gated on its topic alone: admit or watch the inbox topic to let plain clients in.
+- With `MQTT_SENDER_TOPICS=true`, a correlated reply to `request` is accepted only from the request's target, verified. Others are dropped and logged. So `request` completes only with peers that also have the flag on: a peer without it replies on the bare inbox, and the timeout error says its unverified reply was dropped.
+
+The flag only means something if the broker stops one login from publishing under another's name. Each session name must equal its broker username, and the ACL must allow writes to `inbox/<sender>` only under the client's own username. For Mosquitto:
+
+```
+# Read your own inbox, including sender topics
+pattern read claude/sessions/%u/inbox
+pattern read claude/sessions/%u/inbox/+
+# Post to any inbox, as yourself only
+pattern write claude/sessions/+/inbox/%u
+# Optional: plain clients that cannot sign (arrive as unverified)
+pattern write claude/sessions/+/inbox
+```
+
+Sessions can switch one at a time: receiving sender topics does not depend on the flag, only sending does. Add the `inbox/+` read rule before upgrading, because persistent sessions need both inbox subscriptions granted.
+
 ### Broker subscriptions
 
 When you `admit` or `watch` a topic, the plugin automatically subscribes to it on the broker. When you `unadmit` or `unwatch`, it unsubscribes (unless the other list still needs it). Persisted topics are re-subscribed on reconnect.
@@ -226,6 +250,7 @@ sessions/<name>.json        # Per-session config (auto-created)
 | `SESSION_NAME` | `default` | This session's identity |
 | `MQTT_TOPIC_PREFIX` | `claude` | Prefix for all session topics (inbox, status) |
 | `MQTT_PERSISTENT_SESSION` | `false` | Enable broker queueing for the personal inbox only |
+| `MQTT_SENDER_TOPICS` | `false` | Send and receive inbox messages on `inbox/<sender>` so the broker ACL proves the sender (see [Verified senders](#verified-senders)) |
 | `QOS` | `1` | MQTT QoS level (0, 1, or 2) |
 | `HEARTBEAT_INTERVAL` | `60` | Seconds between status heartbeats |
 | `MQTT_REQUEST_TIMEOUT` | `120` | Seconds to wait for a correlated response |
@@ -269,6 +294,7 @@ sessions/<name>.json        # Per-session config (auto-created)
 This plugin bridges an MQTT broker into an LLM's context window. **Any message that passes the gating filters (admitted or watched) reaches the agent.** This means:
 
 - **Broker authentication is your perimeter.** The plugin does not add its own auth layer — it trusts whatever the broker allows. Use broker-level ACLs, username/password, or TLS client certificates to control who can publish.
+- **Sender names are claims unless the broker enforces them.** Without `MQTT_SENDER_TOPICS` and a matching ACL, any publisher can pose as any session. With both, `verified="true"` means the broker checked the name. It says who sent a message, not whether its content is safe.
 - **Admitted messages flow verbatim into the agent's context.** A malicious publisher on an admitted topic could attempt prompt injection. Mitigations:
   - Only admit topics you fully control or trust
   - Use the `watch` + `inbox` pull model for untrusted sources — the agent explicitly requests these messages and can inspect them with more scrutiny

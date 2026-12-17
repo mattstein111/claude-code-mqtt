@@ -4,6 +4,8 @@
  */
 
 import { describe, expect, test } from 'bun:test'
+import { routeMessage } from './inbox'
+import { gateSender } from './message'
 
 // ── Extract matchesPattern for testing ──────────────────────────────────────
 
@@ -201,5 +203,33 @@ describe('parseEnvLine', () => {
 
   test('quoted value with = inside', () => {
     expect(parseEnvLine('PASS="a=b=c"')).toEqual({ key: 'PASS', val: 'a=b=c' })
+  })
+})
+
+// ── Sender gating with sender topics on ─────────────────────────────────────
+
+describe('sender topics gating', () => {
+  const inbox = 'claude/sessions/me/inbox'
+  const admitted = ['peer']
+  const route = (sender: string, verified: boolean) => {
+    const gate = gateSender(sender, verified, true)
+    return routeMessage({
+      pending: false, muted: false, backlog: false, pull: false,
+      admitted: admitted.some(p => matchesPattern(gate, inbox, p)),
+      watched: false,
+    })
+  }
+
+  test('with peer admitted, a bare-inbox message claiming peer is not pushed', () => {
+    expect(route('peer', false)).toBe('drop')
+  })
+
+  test('with peer admitted, a verified message from peer is pushed', () => {
+    expect(route('peer', true)).toBe('push')
+  })
+
+  test('admitting the inbox topic still lets unverified clients in', () => {
+    const gate = gateSender('peer', false, true)
+    expect(matchesPattern(gate, inbox, inbox)).toBe(true)
   })
 })
