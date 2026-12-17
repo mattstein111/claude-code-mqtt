@@ -16,6 +16,17 @@ export function senderFromTopic(inbox: string, topic: string) {
   return /^[a-zA-Z0-9_-]+$/.test(sender) ? sender : null
 }
 
+// With sender topics on, a name in admit/watch/mute must not match a sender
+// that is only claimed in the payload. An empty name matches no pattern, so
+// unverified messages gate on their topic alone.
+export function gateSender(sender: string, verified: boolean | undefined, senderTopics: boolean) {
+  return senderTopics && verified === false ? '' : sender
+}
+
+export function acceptsReply(target: string, sender: string, verified: boolean | undefined, senderTopics: boolean) {
+  return !senderTopics || (verified === true && sender === target)
+}
+
 export function addSender(topic: string, prefix: string, sender: string) {
   const name = topic.startsWith(prefix + '/sessions/') && topic.endsWith('/inbox')
     ? topic.slice(prefix.length + 10, -6) : ''

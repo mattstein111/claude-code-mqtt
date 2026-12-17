@@ -70,11 +70,12 @@ This means you can receive messages from systems that don't know about the envel
 
 ### Verified senders
 
-The `sender` field in the JSON envelope is a claim: any client that may publish to an inbox can write any name. Set `MQTT_SENDER_TOPICS=true` to let the broker vouch for the sender instead:
+The `sender` field in the JSON envelope is a claim: any client that may publish to an inbox can write any name. The broker can vouch for the sender instead:
 
-- `publish`, `reply` and `request` to `<prefix>/sessions/<name>/inbox` go to `<prefix>/sessions/<name>/inbox/<your session>`.
-- The plugin also subscribes to `<prefix>/sessions/<your session>/inbox/+`, takes the sender from the last topic level, and ignores the payload's `sender`.
-- Messages arrive with `verified="true"`. Messages on the bare inbox still arrive, with the payload's sender and `verified="false"`, so Home Assistant and other plain clients keep working. Stored messages keep the flag, and `inbox` marks the unverified ones.
+- Every session subscribes to `<prefix>/sessions/<your session>/inbox/+`, takes the sender from the last topic level, ignores the payload's `sender`, and marks the message `verified="true"`. Messages on the bare inbox arrive with the payload's sender and `verified="false"`, so Home Assistant and other plain clients keep working. Stored messages keep the flag, and `inbox` marks the unverified ones.
+- With `MQTT_SENDER_TOPICS=true`, `publish`, `reply` and `request` to `<prefix>/sessions/<name>/inbox` go to `<prefix>/sessions/<name>/inbox/<your session>`.
+- With `MQTT_SENDER_TOPICS=true`, sender names in `admit`, `watch` and `mute` match verified senders only. An unverified message is gated on its topic alone: admit or watch the inbox topic to let plain clients in.
+- With `MQTT_SENDER_TOPICS=true`, a correlated reply to `request` is accepted only from the request's target, verified. Others are dropped and logged.
 
 The flag only means something if the broker stops one login from publishing under another's name. Each session name must equal its broker username, and the ACL must allow writes to `inbox/<sender>` only under the client's own username. For Mosquitto:
 
@@ -88,7 +89,7 @@ pattern write claude/sessions/+/inbox/%u
 pattern write claude/sessions/+/inbox
 ```
 
-Turn it on for every session at once. A session without the flag does not subscribe to sender topics, so it never sees messages from a session that has it.
+Sessions can switch one at a time: receiving sender topics does not depend on the flag, only sending does. Add the `inbox/+` read rule before upgrading, because persistent sessions need both inbox subscriptions granted.
 
 ### Broker subscriptions
 

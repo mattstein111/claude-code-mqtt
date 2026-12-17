@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { addSender, parseEnvelope, senderFromTopic } from './message'
+import { acceptsReply, addSender, gateSender, parseEnvelope, senderFromTopic } from './message'
 
 test('only string fields have envelope semantics', () => {
   const message = { sender: 'peer', content: 'hello', correlation_id: '123', reply_to: 'test/peer' }
@@ -33,4 +33,18 @@ test('only exact session inboxes gain the sender level', () => {
   expect(addSender('claude/sessions//inbox', 'claude', 'me')).toBe('claude/sessions//inbox')
   expect(addSender('other/sessions/peer/inbox', 'claude', 'me')).toBe('other/sessions/peer/inbox')
   expect(addSender('ha/tts/speak', 'claude', 'me')).toBe('ha/tts/speak')
+})
+
+test('with sender topics on, only verified senders keep their name for gating', () => {
+  expect(gateSender('peer', true, true)).toBe('peer')
+  expect(gateSender('peer', false, true)).toBe('')
+  expect(gateSender('peer', undefined, true)).toBe('peer')
+  expect(gateSender('peer', false, false)).toBe('peer')
+})
+
+test('with sender topics on, a correlated reply must come verified from the target', () => {
+  expect(acceptsReply('peer', 'peer', true, true)).toBe(true)
+  expect(acceptsReply('peer', 'peer', false, true)).toBe(false)
+  expect(acceptsReply('peer', 'other', true, true)).toBe(false)
+  expect(acceptsReply('peer', 'other', false, false)).toBe(true)
 })

@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.6.0] - Unreleased
+
+### Added
+- Broker-verified senders (#48). Every session receives on `inbox/<sender>`, takes the sender from the topic, and marks messages `verified`. With `MQTT_SENDER_TOPICS=true` a session also sends on `inbox/<sender>`, sender names in admit/watch/mute match verified senders only, and correlated replies are accepted only from the verified request target. Needs a broker ACL that limits each login to its own name.
+
 ## [0.5.0] - 2026-12-17
 
 ### Security
@@ -10,7 +15,6 @@ All notable changes to this project will be documented in this file.
 ### Added
 - Codex pull mode with buffered admissions and JSON-line inbox results including request metadata (#25). Codex reads messages by calling `inbox`; nothing wakes an idle Codex chat. See [docs/codex.md](docs/codex.md).
 - Durable SQLite inbox for both clients and optional broker queueing for personal messages with count-only Claude catch-up (#30).
-- Optional broker-verified senders (`MQTT_SENDER_TOPICS=true`): inbox messages travel on `inbox/<sender>`, the sender comes from the topic, and messages carry `verified`. Needs a broker ACL that limits each login to its own name.
 
 ### Changed
 - Request timeouts now include the correlation ID and reply topic so callers can check the outcome before retrying (#29).

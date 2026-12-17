@@ -23,7 +23,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
-import { addSender, parseEnvelope, senderFromTopic, type BufferedMessage } from './message'
+import { acceptsReply, addSender, gateSender, parseEnvelope, senderFromTopic, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
@@ -101,9 +101,9 @@ const topics = {
   status: () => `${TOPIC_PREFIX}/sessions/${SESSION_NAME}/status`,
   sessionInbox: (name: string) => `${TOPIC_PREFIX}/sessions/${name}/inbox`,
 }
-const personalFilters = senderTopics ? [topics.inbox(), `${topics.inbox()}/+`] : [topics.inbox()]
-const isPersonal = (topic: string) => topic === topics.inbox()
-  || (senderTopics && topic.startsWith(topics.inbox() + '/'))
+// Always receive sender topics, so sessions can turn on sending one at a time.
+const personalFilters = [topics.inbox(), `${topics.inbox()}/+`]
+const isPersonal = (topic: string) => topic === topics.inbox() || topic.startsWith(topics.inbox() + '/')
 const outbound = (topic: string) => senderTopics ? addSender(topic, TOPIC_PREFIX, SESSION_NAME) : topic
 
 // ── Per-session config (persists across restarts) ────────────────────────────
@@ -200,6 +200,7 @@ function isWatched(sender: string, topic: string): boolean {
 
 interface PendingRequest {
   correlationId: string
+  target: string
   replyTopic: string
   resolve: (response: string) => void
   timer: ReturnType<typeof setTimeout>
@@ -220,7 +221,7 @@ const mcp = new Server(
       `Send messages to ${TOPIC_PREFIX}/sessions/<name>/inbox. Use raw=true for device payloads.`,
     ].join(' ') : [
       `You are session "${SESSION_NAME}". Messages from MQTT arrive as <channel source="mqtt" topic="..." sender="..." ts="...">. Only admitted senders/topics reach you directly — everything else is silently discarded.`,
-      ...(senderTopics ? ['Inbox messages carry verified="true" when the broker vouches for the sender, and verified="false" when the sender is only claimed in the payload.'] : []),
+      'Inbox messages carry verified="true" when the broker vouches for the sender, and verified="false" when the sender is only claimed in the payload.',
       '',
       'Message flow: admitted = real-time into context, muted = silently dropped, watched = buffered for on-demand reading, everything else = discarded.',
       '',
@@ -476,6 +477,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
 
             pendingRequests.set(correlationId, {
               correlationId,
+              target,
               replyTopic: topics.inbox(),
               resolve,
               timer,
@@ -778,7 +780,7 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
   const { content, correlationId, replyTo } = envelope
   let { sender } = envelope
   let verified: boolean | undefined
-  if (senderTopics && isPersonal(topic)) {
+  if (isPersonal(topic)) {
     const topicSender = senderFromTopic(topics.inbox(), topic)
     if (topicSender === null) {
       log(`[dropped] Invalid sender topic ${JSON.stringify(topic)}`)
@@ -794,10 +796,15 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
   if (sender === SESSION_NAME) return
 
   const pending = correlationId ? pendingRequests.get(correlationId) : undefined
-  const admitted = isAdmitted(sender, topic)
+  if (pending && !acceptsReply(pending.target, sender, verified, senderTopics)) {
+    log(`[dropped] Reply to ${correlationId} from ${JSON.stringify(sender)} (verified=${verified}), expected ${pending.target}`)
+    return
+  }
+  const gate = gateSender(sender, verified, senderTopics)
+  const admitted = isAdmitted(gate, topic)
   const route = routeMessage({
-    pending: pending !== undefined, muted: isMuted(sender, topic), backlog, pull,
-    admitted, watched: isWatched(sender, topic),
+    pending: pending !== undefined, muted: isMuted(gate, topic), backlog, pull,
+    admitted, watched: isWatched(gate, topic),
   })
   if (route === 'resolve' && pending) {
     clearTimeout(pending.timer)
