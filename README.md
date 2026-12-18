@@ -247,6 +247,10 @@ sessions/<name>.json        # Per-session config (auto-created)
 | `MQTT_BROKER_URL` | `mqtt://localhost:1883` | Broker connection URL |
 | `MQTT_USERNAME` | — | Broker auth username |
 | `MQTT_PASSWORD` | — | Broker auth password |
+| `MQTT_CA_FILE` | — | CA certificate (PEM) used to verify the broker, for `mqtts://` |
+| `MQTT_CERT_FILE` | — | Client certificate (PEM). Set with `MQTT_KEY_FILE` |
+| `MQTT_KEY_FILE` | — | Client private key (PEM). Set with `MQTT_CERT_FILE` |
+| `MQTT_CERT_COMMAND` | — | Shell command that renews the certificate files; run in the background when the certificate is missing or two thirds through its lifetime (see [TLS and client certificates](#tls-and-client-certificates)) |
 | `SESSION_NAME` | `default` | This session's identity |
 | `MQTT_TOPIC_PREFIX` | `claude` | Prefix for all session topics (inbox, status) |
 | `MQTT_PERSISTENT_SESSION` | `false` | Enable broker queueing for the personal inbox only |
@@ -270,6 +274,47 @@ sessions/<name>.json        # Per-session config (auto-created)
 }
 ```
 
+## TLS and client certificates
+
+The plugin connects over TLS when `MQTT_BROKER_URL` starts with `mqtts://`. Set `MQTT_CA_FILE` if the broker's certificate comes from your own CA. With a client certificate, the broker can identify each session without a password: Mosquitto's `use_identity_as_username` takes the certificate's common name as the username, so ACL patterns with `%u` keep working.
+
+Setting up the broker's TLS listener and CA is up to you; see the [Mosquitto TLS documentation](https://mosquitto.org/man/mosquitto-tls-7.html). The plugin only reads files. `tools/mqtt-cert` issues the client certificate, from a CA you already have or from HashiCorp Vault:
+
+```bash
+# Existing CA: a directory with ca.key and ca.crt
+tools/mqtt-cert client ~/.claude/channels/mqtt/tls my-session --local ./ca
+
+# Vault PKI: the key is made locally and only the CSR goes to Vault
+tools/mqtt-cert client ~/.claude/channels/mqtt/tls my-session --vault pki/mqtt-client --ttl 720h
+```
+
+Each `client` run writes `<session>.key` (0600), `<session>.crt` and `ca.crt` (the issuing CA) to the output directory. The common name is the session name, which must match `SESSION_NAME` and the broker's ACL. In Vault mode, the role should allow only the caller's own name. One way is a role per session with `allowed_domains=<session>`, `allow_bare_domains=true` and `client_flag=true`, and a policy that lets each login write only `pki/sign/<its role>`.
+
+```
+MQTT_BROKER_URL=mqtts://broker.example.com:8883
+MQTT_CA_FILE=/path/to/broker-ca.crt
+MQTT_CERT_FILE=/home/me/.claude/channels/mqtt/tls/my-session.crt
+MQTT_KEY_FILE=/home/me/.claude/channels/mqtt/tls/my-session.key
+# Optional: renew short-lived certificates automatically
+MQTT_CERT_COMMAND=/path/to/tools/mqtt-cert client /home/me/.claude/channels/mqtt/tls my-session --vault pki/mqtt-client
+```
+
+Paths are not expanded, so write them out in full (no `~`). `MQTT_CA_FILE` verifies the broker, so point it at the CA that signed the broker's certificate. That is `ca.crt` only if the same CA issued both. The plugin reads the files at startup and again on every reconnect, so a renewed certificate is picked up without a restart. `MQTT_CERT_COMMAND` never holds up startup or a reconnect: it runs in the background at startup if the certificate is missing or due, then again at the two-thirds mark of each new certificate, whether or not the connection drops. If it fails, the plugin logs the error, keeps the files it has, and retries after 1 minute, doubling up to 15 minutes. The broker checks a certificate only when a client connects, so a connection that is already open outlives its certificate.
+
+The broker needs these settings on its TLS listener for the plugin's identity model: `require_certificate` so every client presents one, and `use_identity_as_username` so the common name becomes the username that the ACL's `%u` patterns and verified sender topics rely on. For example:
+
+```
+listener 8883
+cafile /mosquitto/config/ca.crt
+certfile /mosquitto/config/broker.example.com.crt
+keyfile /mosquitto/config/broker.example.com.key
+require_certificate true
+use_identity_as_username true
+acl_file /mosquitto/config/acl
+```
+
+The script needs OpenSSL 1.1.1 or later, and for Vault mode the `vault` CLI (with `VAULT_ADDR` and `VAULT_TOKEN` set) and `jq`.
+
 ## Troubleshooting
 
 **Messages not appearing?**
@@ -285,7 +330,8 @@ sessions/<name>.json        # Per-session config (auto-created)
 - `SESSION_NAME` is sanitized to `[a-zA-Z0-9_-]` only. Characters like `.` or `/` are silently stripped. Set `SESSION_NAME=my-session` (hyphens and underscores are fine).
 
 **Using a TLS broker?**
-- Set `MQTT_BROKER_URL=mqtts://broker.example.com:8883` for TLS connections. The plugin uses the mqtt.js library which supports `mqtts://` URLs. For custom CA certificates or client certificates, you'll need to modify the `mqtt.connect()` options in `server.ts`.
+- Set `MQTT_BROKER_URL=mqtts://broker.example.com:8883`, plus `MQTT_CA_FILE` for a private CA. See [TLS and client certificates](#tls-and-client-certificates).
+- `Cannot read cert file` or a TLS handshake error in stderr: check the paths, and that the certificate's common name equals `SESSION_NAME`.
 
 ## Security considerations
 
