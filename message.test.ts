@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { acceptsReply, addSender, gateSender, parseEnvelope, requestTimeoutMessage, senderFromTopic, verifiedSender } from './message'
+import { acceptsReply, addSender, gateSender, parseEnvelope, requestTimeoutMessage, senderFromTopic, topicFits, verifiedSender } from './message'
 
 test('only string fields have envelope semantics', () => {
   const message = { sender: 'peer', content: 'hello', correlation_id: '123', reply_to: 'test/peer' }
@@ -62,4 +62,12 @@ test('a request timeout names the unverified reply it dropped', () => {
   const dropped = requestTimeoutMessage('b', 6, 'id', 'claude/sessions/a/inbox', 'b')
   expect(dropped).toContain('An unverified reply from "b" was dropped')
   expect(dropped).toContain('MQTT_SENDER_TOPICS=true')
+})
+
+test('topics must fit the two-byte MQTT length', () => {
+  expect(topicFits('a'.repeat(65535))).toBe(true)
+  expect(topicFits('a'.repeat(65536))).toBe(false)
+  // Counted in UTF-8 bytes, not characters
+  expect(topicFits('é'.repeat(32767))).toBe(true)
+  expect(topicFits('é'.repeat(32768))).toBe(false)
 })

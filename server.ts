@@ -23,7 +23,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
-import { acceptsReply, addSender, gateSender, parseEnvelope, requestTimeoutMessage, senderFromTopic, verifiedSender, type BufferedMessage } from './message'
+import { acceptsReply, addSender, gateSender, MAX_TOPIC_BYTES, parseEnvelope, requestTimeoutMessage, senderFromTopic, topicFits, verifiedSender, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox } from './codex/delivery'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
@@ -425,11 +425,18 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
     return v
   }
 
+  // Anything that goes on the wire as a topic or filter must fit MQTT's limit.
+  function requireTopic(name: string): string {
+    const v = requireString(name)
+    if (!topicFits(v)) throw new Error(`"${name}" is longer than MQTT's ${MAX_TOPIC_BYTES}-byte topic limit`)
+    return v
+  }
+
   try {
     switch (req.params.name) {
       case 'reply':
       case 'publish': {
-        const topic = requireString('topic')
+        const topic = requireTopic('topic')
         const msg = requireString('text')
         const retain = (args.retain as boolean) ?? false
         const correlationId = args.correlation_id as string | undefined
@@ -441,7 +448,8 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           ...(correlationId && { correlation_id: correlationId }),
         })
         const sent = outbound(topic)
-        mqttClient.publish(sent, payload, { qos: QOS, retain })
+        if (!topicFits(sent)) return err(`Topic is longer than MQTT's ${MAX_TOPIC_BYTES}-byte limit`)
+        mqttClient.publish(sent, payload, { qos: QOS, retain }, logPublishError(sent))
         return text(`Published to ${sent}${raw ? ' (raw)' : ''}`)
       }
 
@@ -456,6 +464,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
         const timeoutSecs = Math.max(1, Math.min(rawTimeout, 600))
         const correlationId = randomUUID()
         const targetTopic = outbound(topics.sessionInbox(target))
+        if (!topicFits(targetTopic)) return err(`Target topic is longer than MQTT's ${MAX_TOPIC_BYTES}-byte limit`)
 
         // Publish the request with correlation_id and reply_to
         mqttClient.publish(targetTopic, JSON.stringify({
@@ -464,7 +473,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           content: msg,
           correlation_id: correlationId,
           reply_to: topics.inbox(),
-        }), { qos: QOS })
+        }), { qos: QOS }, logPublishError(targetTopic))
 
         log(`[request] Sent to ${target} (correlation: ${correlationId}): ${msg.substring(0, 80)}`)
 
@@ -516,7 +525,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'admit': {
-        const pattern = requireString('pattern')
+        const pattern = requireTopic('pattern')
         if (!sessionConfig.admitted.includes(pattern)) {
           sessionConfig.admitted.push(pattern)
           saveSessionConfig(sessionConfig)
@@ -529,7 +538,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'unadmit': {
-        const pattern = requireString('pattern')
+        const pattern = requireTopic('pattern')
         sessionConfig.admitted = sessionConfig.admitted.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
         if (!(persistent && personalFilters.includes(pattern)) && !sessionConfig.watched.includes(pattern)) {
@@ -557,7 +566,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'watch': {
-        const pattern = requireString('pattern')
+        const pattern = requireTopic('pattern')
         if (!sessionConfig.watched.includes(pattern)) {
           sessionConfig.watched.push(pattern)
           saveSessionConfig(sessionConfig)
@@ -570,7 +579,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'unwatch': {
-        const pattern = requireString('pattern')
+        const pattern = requireTopic('pattern')
         sessionConfig.watched = sessionConfig.watched.filter(p => p !== pattern)
         saveSessionConfig(sessionConfig)
         if (!(persistent && personalFilters.includes(pattern)) && !sessionConfig.admitted.includes(pattern)) {
@@ -600,14 +609,14 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
       }
 
       case 'subscribe': {
-        const topic = requireString('topic')
+        const topic = requireTopic('topic')
         subscribeLive(topic)
         activeSubscriptions.add(topic)
         return text(`Subscribed to ${topic}. Note: messages will only be delivered if the topic is also admitted or watched.`)
       }
 
       case 'unsubscribe': {
-        const topic = requireString('topic')
+        const topic = requireTopic('topic')
         if (persistent && personalFilters.includes(topic)) return err('Persistent inbox subscription is reserved')
         mqttClient.unsubscribe(topic)
         activeSubscriptions.delete(topic)
@@ -681,6 +690,10 @@ function publishStatus() {
     JSON.stringify({ status: 'online', lastSeen: new Date().toISOString(), startedAt, session: SESSION_NAME }),
     { qos: 1, retain: true },
   )
+}
+
+function logPublishError(topic: string) {
+  return (e?: Error) => { if (e) log(`Publish to ${JSON.stringify(topic.slice(0, 120))} failed: ${e.message}`) }
 }
 
 function subscribeLive(topic: string) {
