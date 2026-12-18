@@ -25,7 +25,7 @@ import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
 import { acceptsReply, addSender, gateSender, MAX_TOPIC_BYTES, parseEnvelope, requestTimeoutMessage, senderFromTopic, topicFits, verifiedSender, type BufferedMessage } from './message'
 import { capabilities, formatPullInbox } from './codex/delivery'
-import { loadTls, tlsConfigFromEnv } from './tls'
+import { CertRenewer, readTls, tlsConfigFromEnv } from './tls'
 import { readFileSync, writeFileSync, mkdirSync } from 'fs'
 import { homedir } from 'os'
 import { join, dirname } from 'path'
@@ -665,8 +665,10 @@ const catchUp = new CatchUp()
 const credentials = {
   ...(MQTT_USERNAME && { username: MQTT_USERNAME }),
   ...(MQTT_PASSWORD && { password: MQTT_PASSWORD }),
-  ...loadTls(tlsConfig, log),
+  ...readTls(tlsConfig, log),
 }
+const certRenewer = new CertRenewer(tlsConfig, log)
+certRenewer.start()
 const inboxClient = persistent ? mqtt.connect(BROKER_URL, {
   ...credentials, clientId, clean: false, resubscribe: false, reconnectPeriod: 5000,
 }) : undefined
@@ -729,7 +731,7 @@ mqttClient.on('reconnect', () => log('Reconnecting...'))
 // just before it does, so this is where a renewed certificate gets picked up.
 if (tlsConfig.cert || tlsConfig.ca) {
   for (const client of [mqttClient, inboxClient]) {
-    client?.on('reconnect', () => Object.assign(client.options, loadTls(tlsConfig, log)))
+    client?.on('reconnect', () => Object.assign(client.options, readTls(tlsConfig, log)))
   }
 }
 
@@ -885,6 +887,7 @@ function shutdown() {
   log('Shutting down...')
   clearInterval(heartbeat)
   clearInterval(bufferSweep)
+  certRenewer.stop()
 
   // Clean up pending requests
   for (const [id, pending] of pendingRequests) {

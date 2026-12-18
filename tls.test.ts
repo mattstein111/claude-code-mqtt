@@ -1,20 +1,36 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { createServer, type TLSSocket } from 'node:tls'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import mqtt from 'mqtt'
-import { loadTls, needsRenewal, tlsConfigFromEnv } from './tls'
+import { CertRenewer, needsRenewal, readTls, tlsConfigFromEnv } from './tls'
 
 const script = join(import.meta.dir, 'tools', 'mqtt-cert')
 let dir: string
 const run = (...args: string[]) => execFileSync(script, args, { stdio: 'pipe' })
 
-beforeAll(() => {
+// The broker's CA and certificate come from the user's own PKI; the tests make
+// a throwaway one with openssl.
+const openssl = (...args: string[]) => execFileSync('openssl', args, { stdio: 'pipe' })
+function makeBrokerPki(ca: string, broker: string) {
+  mkdirSync(ca, { recursive: true })
+  mkdirSync(broker, { recursive: true })
+  openssl('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-days', '2',
+    '-subj', '/CN=test CA', '-addext', 'basicConstraints=critical,CA:true',
+    '-addext', 'keyUsage=critical,keyCertSign,cRLSign', '-keyout', join(ca, 'ca.key'), '-out', join(ca, 'ca.crt'))
+  openssl('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=localhost',
+    '-keyout', join(broker, 'localhost.key'), '-out', join(broker, 'localhost.csr'))
+  const ext = join(broker, 'ext.cnf')
+  Bun.write(ext, 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n')
+  openssl('x509', '-req', '-in', join(broker, 'localhost.csr'), '-CA', join(ca, 'ca.crt'), '-CAkey', join(ca, 'ca.key'),
+    '-CAcreateserial', '-days', '2', '-extfile', ext, '-out', join(broker, 'localhost.crt'))
+}
+
+beforeAll(async () => {
   dir = mkdtempSync(join(tmpdir(), 'mqtt-cert-'))
-  run('ca', join(dir, 'ca'))
-  run('server', join(dir, 'ca'), join(dir, 'broker'), 'localhost', '--san', 'IP:127.0.0.1')
+  makeBrokerPki(join(dir, 'ca'), join(dir, 'broker'))
   run('client', join(dir, 'client'), 'peer', '--local', join(dir, 'ca'))
 })
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
@@ -39,27 +55,66 @@ test('renewal is due once two thirds of the lifetime has passed', () => {
   expect(needsRenewal('not a certificate')).toBe(true)
 })
 
-test('a missing certificate runs the command; a failing command keeps the old files', () => {
+const until = async (cond: () => boolean, ms = 5000) => {
+  for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(20)) if (cond()) return
+  throw Error('timed out')
+}
+
+test('a missing certificate is issued in the background, and a fresh one is left alone', async () => {
   const out = join(dir, 'renew')
   const config = {
     ca: join(out, 'ca.crt'), cert: join(out, 'peer.crt'), key: join(out, 'peer.key'),
     command: `${script} client ${out} peer --local ${join(dir, 'ca')}`,
   }
   const logs: string[] = []
-  const first = loadTls(config, m => logs.push(m))
-  expect(first.cert?.toString()).toContain('BEGIN CERTIFICATE')
-  expect(first.key).toBeDefined()
+  expect(readTls(config, m => logs.push(m)).cert).toBeUndefined()
+  const renewer = new CertRenewer(config, m => logs.push(m))
+  renewer.start()
+  await until(() => logs.includes('Client certificate renewed'))
+  renewer.stop()
+  const issued = readTls(config, () => {})
+  expect(issued.cert?.toString()).toContain('BEGIN CERTIFICATE')
   expect(statSync(config.key).mode & 0o777).toBe(0o600)
 
-  // Fresh certificate: the command is not run again.
   const marker = join(dir, 'ran')
-  expect(loadTls({ ...config, command: `touch ${marker}` }, () => {}).cert).toEqual(first.cert!)
-  expect(() => statSync(marker)).toThrow()
+  const fresh = new CertRenewer({ ...config, command: `touch ${marker}` }, () => {})
+  fresh.start()
+  await Bun.sleep(200)
+  fresh.stop()
+  expect(existsSync(marker)).toBe(false)
+})
 
-  rmSync(config.cert)
-  const kept = loadTls({ ...config, command: 'echo boom >&2; exit 1' }, m => logs.push(m))
-  expect(kept.cert).toBeUndefined()
-  expect(logs.some(l => l.includes('renewal failed: boom'))).toBe(true)
+test('a hanging command delays neither reading the files nor connecting', async () => {
+  const config = {
+    cert: join(dir, 'hang', 'peer.crt'), key: join(dir, 'hang', 'peer.key'),
+    command: 'sleep 5',
+  }
+  const t0 = performance.now()
+  const renewer = new CertRenewer(config, () => {})
+  renewer.start()
+  readTls(config, () => {})
+  const client = mqtt.connect('mqtt://127.0.0.1:1', { reconnectPeriod: 0, connectTimeout: 500 })
+  client.on('error', () => {})
+  // The command sleeps 5 s; anything well under that means nothing waited on it.
+  expect(performance.now() - t0).toBeLessThan(1000)
+  client.end(true)
+  renewer.stop()
+})
+
+test('a failing command backs off, doubling up to the cap, and keeps the old files', async () => {
+  const runs = join(dir, 'runs')
+  const config = { cert: join(dir, 'none', 'peer.crt'), key: join(dir, 'none', 'peer.key'),
+    command: `echo x >> ${runs}; echo boom >&2; exit 1` }
+  const logs: string[] = []
+  const renewer = new CertRenewer(config, m => logs.push(m), { minBackoff: 50, maxBackoff: 200, timeout: 5000 })
+  renewer.start()
+  await Bun.sleep(900)
+  renewer.stop()
+  const delays = logs.map(l => l.match(/renewal failed: boom; retrying in (\d+)s/)).filter(Boolean)
+  expect(delays.length).toBeGreaterThanOrEqual(3)
+  // 50, 100, 200, 200 ms ... : 900 ms allows at most about six attempts, not hundreds.
+  expect(readFileSync(runs, 'utf8').split('\n').filter(Boolean).length).toBeLessThanOrEqual(7)
+  expect(readTls(config, () => {}).cert).toBeUndefined()
 })
 
 test('mqtt.js presents the client certificate to a broker that requires one', async () => {
@@ -77,7 +132,7 @@ test('mqtt.js presents the client certificate to a broker that requires one', as
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port
 
-  const tls = loadTls(tlsConfigFromEnv({
+  const tls = readTls(tlsConfigFromEnv({
     MQTT_CA_FILE: join(dir, 'client', 'ca.crt'),
     MQTT_CERT_FILE: join(dir, 'client', 'peer.crt'),
     MQTT_KEY_FILE: join(dir, 'client', 'peer.key'),
