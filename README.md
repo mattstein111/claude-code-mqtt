@@ -250,7 +250,7 @@ sessions/<name>.json        # Per-session config (auto-created)
 | `MQTT_CA_FILE` | — | CA certificate (PEM) used to verify the broker, for `mqtts://` |
 | `MQTT_CERT_FILE` | — | Client certificate (PEM). Set with `MQTT_KEY_FILE` |
 | `MQTT_KEY_FILE` | — | Client private key (PEM). Set with `MQTT_CERT_FILE` |
-| `MQTT_CERT_COMMAND` | — | Shell command that renews the certificate files; run before connecting when the certificate is missing or two thirds through its lifetime (see [TLS and client certificates](#tls-and-client-certificates)) |
+| `MQTT_CERT_COMMAND` | — | Shell command that renews the certificate files; run in the background when the certificate is missing or two thirds through its lifetime (see [TLS and client certificates](#tls-and-client-certificates)) |
 | `SESSION_NAME` | `default` | This session's identity |
 | `MQTT_TOPIC_PREFIX` | `claude` | Prefix for all session topics (inbox, status) |
 | `MQTT_PERSISTENT_SESSION` | `false` | Enable broker queueing for the personal inbox only |
@@ -278,12 +278,10 @@ sessions/<name>.json        # Per-session config (auto-created)
 
 The plugin connects over TLS when `MQTT_BROKER_URL` starts with `mqtts://`. Set `MQTT_CA_FILE` if the broker's certificate comes from your own CA. With a client certificate, the broker can identify each session without a password: Mosquitto's `use_identity_as_username` takes the certificate's common name as the username, so ACL patterns with `%u` keep working.
 
-The plugin only reads files. `tools/mqtt-cert` issues them, from a local CA or from HashiCorp Vault:
+Setting up the broker's TLS listener and CA is up to you; see the [Mosquitto TLS documentation](https://mosquitto.org/man/mosquitto-tls-7.html). The plugin only reads files. `tools/mqtt-cert` issues the client certificate, from a CA you already have or from HashiCorp Vault:
 
 ```bash
-# Local CA, kept on the broker host
-tools/mqtt-cert ca ./ca
-tools/mqtt-cert server ./ca ./broker broker.example.com --san IP:192.0.2.10
+# Existing CA: a directory with ca.key and ca.crt
 tools/mqtt-cert client ~/.claude/channels/mqtt/tls my-session --local ./ca
 
 # Vault PKI: the key is made locally and only the CSR goes to Vault
@@ -301,9 +299,9 @@ MQTT_KEY_FILE=/home/me/.claude/channels/mqtt/tls/my-session.key
 MQTT_CERT_COMMAND=/path/to/tools/mqtt-cert client /home/me/.claude/channels/mqtt/tls my-session --vault pki/mqtt-client
 ```
 
-Paths are not expanded, so write them out in full (no `~`). `MQTT_CA_FILE` verifies the broker, so point it at the CA that signed the broker's certificate. That is `ca.crt` only if the same CA issued both. The plugin reads the files at startup and again on every reconnect, so a renewed certificate is picked up without a restart. The broker checks a certificate only when a client connects, so a connection that is already open outlives its certificate. If `MQTT_CERT_COMMAND` fails, the plugin logs the error and connects with the files it has.
+Paths are not expanded, so write them out in full (no `~`). `MQTT_CA_FILE` verifies the broker, so point it at the CA that signed the broker's certificate. That is `ca.crt` only if the same CA issued both. The plugin reads the files at startup and again on every reconnect, so a renewed certificate is picked up without a restart. `MQTT_CERT_COMMAND` never holds up startup or a reconnect: it runs in the background at startup if the certificate is missing or due, then again at the two-thirds mark of each new certificate, whether or not the connection drops. If it fails, the plugin logs the error, keeps the files it has, and retries after 1 minute, doubling up to 15 minutes. The broker checks a certificate only when a client connects, so a connection that is already open outlives its certificate.
 
-Mosquitto listener:
+The broker needs these settings on its TLS listener for the plugin's identity model: `require_certificate` so every client presents one, and `use_identity_as_username` so the common name becomes the username that the ACL's `%u` patterns and verified sender topics rely on. For example:
 
 ```
 listener 8883

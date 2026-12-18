@@ -1,30 +1,28 @@
 #!/usr/bin/env bash
-# Issue TLS certificates for claude-code-mqtt and its broker.
+# Issue a TLS client certificate for claude-code-mqtt.
 #
-#   mqtt-cert ca <ca-dir> [--days N]
-#       Create a local certificate authority: <ca-dir>/ca.key and ca.crt.
-#   mqtt-cert server <ca-dir> <out-dir> <hostname> [--san DNS:x,IP:y] [--days N]
-#       Broker certificate signed by the local CA.
 #   mqtt-cert client <out-dir> <session> --local <ca-dir> [--days N]
 #   mqtt-cert client <out-dir> <session> --vault <pki-mount>/<role> [--ttl 720h]
 #       Client certificate whose common name is the session name. The key is
 #       created here and never leaves this machine; only a CSR is signed.
+#       --local signs with an existing CA (<ca-dir>/ca.key and ca.crt).
 #       Vault mode uses the vault CLI with VAULT_ADDR and VAULT_TOKEN as set.
 #
-# Output files: <name>.key (0600), <name>.crt and ca.crt in <out-dir>. Existing
-# files are replaced only once the new certificate is complete, so the plugin
-# can run this as MQTT_CERT_COMMAND and keep its old files if it fails.
+# The broker's own CA and certificate are out of scope: see the Mosquitto TLS
+# docs. Output files: <session>.key (0600), <session>.crt and ca.crt in
+# <out-dir>. Existing files are replaced only once the new certificate is
+# complete, so the plugin can run this as MQTT_CERT_COMMAND and keep its old
+# files if it fails.
 #
 # Needs OpenSSL 1.1.1 or later; vault mode also needs the vault CLI and jq.
 set -euo pipefail
 umask 077
 
 die() { echo "mqtt-cert: $*" >&2; exit 1; }
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 days=825
 ttl=720h
-san=
 local_ca=
 vault_path=
 
@@ -33,7 +31,6 @@ parse_opts() {
     case "$1" in
       --days) days=${2:?}; shift 2 ;;
       --ttl) ttl=${2:?}; shift 2 ;;
-      --san) san=${2:?}; shift 2 ;;
       --local) local_ca=${2:?}; shift 2 ;;
       --vault) vault_path=${2:?}; shift 2 ;;
       *) die "unknown option $1" ;;
@@ -47,7 +44,7 @@ new_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkey
 
 # sign_local <ca-dir> <csr> <out-crt> <extensions>
 sign_local() {
-  [ -f "$1/ca.key" ] && [ -f "$1/ca.crt" ] || die "no CA in $1 (run: mqtt-cert ca $1)"
+  [ -f "$1/ca.key" ] && [ -f "$1/ca.crt" ] || die "no CA in $1 (needs ca.key and ca.crt)"
   openssl x509 -req -in "$2" -CA "$1/ca.crt" -CAkey "$1/ca.key" -CAcreateserial \
     -days "$days" -sha256 -out "$3" -extfile <(printf '%s\n' "$4") 2>/dev/null
 }
@@ -65,35 +62,6 @@ install_files() {
 cmd=${1:-}; [ -n "$cmd" ] || usage; shift
 
 case "$cmd" in
-  ca)
-    [ $# -ge 1 ] || usage
-    dir=$1; shift; parse_opts "$@"
-    [ -e "$dir/ca.key" ] && die "$dir/ca.key exists; refusing to replace a CA"
-    mkdir -p "$dir"
-    new_key "$dir/ca.key"
-    openssl req -x509 -new -key "$dir/ca.key" -sha256 -days "$days" -subj "/CN=claude-code-mqtt CA" \
-      -addext "basicConstraints=critical,CA:true" -addext "keyUsage=critical,keyCertSign,cRLSign" \
-      -out "$dir/ca.crt"
-    chmod 644 "$dir/ca.crt"
-    echo "CA created: $dir/ca.crt (keep $dir/ca.key private)"
-    ;;
-
-  server)
-    [ $# -ge 3 ] || usage
-    ca=$1 out=$2 host=$3; shift 3; parse_opts "$@"
-    work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
-    new_key "$work/$host.key"
-    openssl req -new -key "$work/$host.key" -subj "/CN=$host" -out "$work/csr.pem"
-    sign_local "$ca" "$work/csr.pem" "$work/$host.crt" \
-      "basicConstraints=CA:false
-keyUsage=critical,digitalSignature
-extendedKeyUsage=serverAuth
-subjectAltName=DNS:$host${san:+,$san}"
-    cp "$ca/ca.crt" "$work/ca.crt"
-    install_files "$work" "$out" "$host"
-    echo "Server certificate: $out/$host.crt"
-    ;;
-
   client)
     [ $# -ge 2 ] || usage
     out=$1 name=$2; shift 2; parse_opts "$@"
