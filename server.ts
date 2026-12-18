@@ -41,6 +41,10 @@ const PKG_VERSION: string = JSON.parse(readFileSync(join(__dirname, 'package.jso
 const STATE_DIR = process.env.MQTT_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'mqtt')
 const ENV_FILE = join(STATE_DIR, '.env')
 
+// The shared broker file must not select a local executable or target thread.
+const pull = process.argv.includes('--codex')
+const queueEnv = pull && process.env.MQTT_CODEX_THREAD ? { ...process.env } : undefined
+
 // Load .env into process.env (real env wins)
 try {
   for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
@@ -59,7 +63,6 @@ try {
   }
 } catch {}
 
-const pull = process.argv.includes('--codex')
 const BROKER_URL = process.env.MQTT_BROKER_URL ?? 'mqtt://localhost:1883'
 const MQTT_USERNAME = process.env.MQTT_USERNAME
 const MQTT_PASSWORD = process.env.MQTT_PASSWORD
@@ -148,11 +151,14 @@ const sessionConfig = loadSessionConfig()
 
 const clientId = inboxId(BROKER_URL, topics.inbox())
 const buffer = openInbox(STATE_DIR, clientId, sessionConfig, topics.inbox())
+const wake = queueEnv ? (await import('./codex/queue')).openQueue(queueEnv, STATE_DIR, clientId) : undefined
+if (queueEnv && !wake) log('Codex queue disabled. Check queue configuration and state directory.')
 function bufferMessage(message: BufferedMessage, protectAck = false, batch?: string) {
   try {
     if (buffer.store(message, batch)) {
       log('Personal mail evicted at the 10,000-row limit. Check inbox and status.')
     }
+    return true
   } catch {
     if (protectAck) {
       log('Persistent inbox write failed. Stopping before PUBACK.')
@@ -633,6 +639,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
           syncWarning: catchUp.warning ?? null,
           inboxConnected: (inboxClient ?? mqttClient).connected && !catchUp.subscriptionDenied,
           personalEvictions: buffer.personalEvictions,
+          ...(pull && { queueWake: wake?.status ?? false }),
           delivery: pull ? 'inbox' : 'claude',
           version: PKG_VERSION,
           broker: BROKER_URL,
@@ -724,8 +731,8 @@ mqttClient.on('reconnect', () => log('Reconnecting...'))
 
 // ── Inbound message handler ─────────────────────────────────────────────────
 
-mqttClient.on('message', (topic, payload) => {
-  if (!persistent || !isPersonal(topic)) void receive(topic, payload)
+mqttClient.on('message', (topic, payload, packet) => {
+  if (!persistent || !isPersonal(topic)) void receive(topic, payload, false, false, packet.retain || packet.dup)
 })
 
 if (inboxClient) {
@@ -779,11 +786,11 @@ if (inboxClient) {
       if (count && batch) notify(catchUpNotice(count, buffer.retained(batch)))
       return
     }
-    void receive(topic, payload, catchUp.bufferOnly(packet), packet.qos === 1)
+    void receive(topic, payload, catchUp.bufferOnly(packet), packet.qos === 1, packet.retain)
   })
 }
 
-async function receive(topic: string, payload: Buffer, backlog = false, protectAck = false) {
+async function receive(topic: string, payload: Buffer, backlog = false, protectAck = false, replay = false) {
   // Reject oversized payloads
   if (payload.length > MAX_PAYLOAD_BYTES) {
     log(`[dropped] Payload too large (${(payload.length / 1024 / 1024).toFixed(1)}MB) on ${topic}`)
@@ -848,7 +855,9 @@ async function receive(topic: string, payload: Buffer, backlog = false, protectA
     return
   }
   if (route === 'store') {
-    bufferMessage(message, protectAck)
+    if (bufferMessage(message, protectAck) && wake && admitted && !replay && topic === topics.inbox()) {
+      wake.stored(message, envelope.sent)
+    }
     return
   }
   if (route === 'push') {
@@ -870,6 +879,7 @@ let stopping = false
 function shutdown() {
   if (stopping) return
   stopping = true
+  wake?.close()
   inboxClient?.end(true)
   log('Shutting down...')
   clearInterval(heartbeat)
