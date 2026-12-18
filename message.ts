@@ -8,6 +8,11 @@ export interface BufferedMessage {
   verified?: boolean
 }
 
+// MQTT encodes a topic length in two bytes. mqtt.js 5.18 refuses longer
+// topics through the publish callback; older releases wedged the connection.
+export const MAX_TOPIC_BYTES = 65535
+export const topicFits = (topic: string) => Buffer.byteLength(topic, 'utf8') <= MAX_TOPIC_BYTES
+
 // The broker's ACL, not this plugin, makes a sender topic trustworthy: each login
 // may publish only to <inbox>/<its own username>.
 export function senderFromTopic(inbox: string, topic: string) {
