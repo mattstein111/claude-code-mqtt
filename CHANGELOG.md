@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.6.1] - 2026-12-18
 
 ### Security
 - Upgraded `mqtt` from 5.17.0 to 5.18.0 (#54). Before it, publishing to a topic over 65,535 bytes left a partial packet on the wire, and the session could not reconnect until it restarted ([GHSA-pvrg-p9m2-7qv5](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-pvrg-p9m2-7qv5), high). A `reply_to` in an untrusted message could trigger this. The release's two MQTT 5-only advisories don't affect the plugin, which connects with MQTT 3.1.1.
