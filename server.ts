@@ -20,6 +20,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
   ListToolsRequestSchema,
   CallToolRequestSchema,
+  type CallToolRequest,
 } from '@modelcontextprotocol/sdk/types.js'
 import mqtt from 'mqtt'
 import { CatchUp, catchUpNotice, inboxId, openInbox, routeMessage } from './inbox'
@@ -150,8 +151,14 @@ const sessionConfig = loadSessionConfig()
 // ── Message buffer ───────────────────────────────────────────────────────────
 
 const clientId = inboxId(BROKER_URL, topics.inbox())
+const hosting = pull && process.argv.includes('--codex-host')
+if (hosting && !queueEnv?.MQTT_CODEX_THREAD) throw Error('Host requires an explicit target thread')
+const host = queueEnv ? await import('./codex/host') : undefined
+const ownership = host?.claim(STATE_DIR, clientId)
+if (ownership) process.on('exit', () => ownership.close())
 const buffer = openInbox(STATE_DIR, clientId, sessionConfig, topics.inbox())
 const wake = queueEnv ? (await import('./codex/queue')).openQueue(queueEnv, STATE_DIR, clientId) : undefined
+if (hosting && !wake) throw Error('Host requires valid queue settings')
 if (queueEnv && !wake) log('Codex queue disabled. Check queue configuration and state directory.')
 function bufferMessage(message: BufferedMessage, protectAck = false, batch?: string) {
   try {
@@ -217,7 +224,8 @@ const pendingRequests = new Map<string, PendingRequest>()
 
 // ── MCP Server ───────────────────────────────────────────────────────────────
 
-const mcp = new Server(
+const activeSubscriptions = new Set<string>(personalFilters)
+const makeServer = () => new Server(
   { name: 'mqtt', version: PKG_VERSION },
   {
     capabilities: capabilities(pull),
@@ -255,7 +263,7 @@ const mcp = new Server(
 
 // ── Tools ────────────────────────────────────────────────────────────────────
 
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+const listTools = async (): Promise<import('@modelcontextprotocol/sdk/types.js').ListToolsResult> => ({
   tools: [
     {
       name: 'reply',
@@ -416,14 +424,16 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: { type: 'object', properties: {} },
     },
   ],
-}))
+})
 
-const activeSubscriptions = new Set<string>(personalFilters)
-
-mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
+async function callTool(req: CallToolRequest) {
   const args = (req.params.arguments ?? {}) as Record<string, unknown>
   const text = (s: string) => ({ content: [{ type: 'text' as const, text: s }] })
   const err = (s: string) => ({ content: [{ type: 'text' as const, text: s }], isError: true })
+
+  if (hosting && req.params._meta?.threadId !== queueEnv?.MQTT_CODEX_THREAD) {
+    return err('This MQTT identity belongs to another thread. Configure a separate named inbox.')
+  }
 
   function requireString(name: string): string {
     const v = args[name]
@@ -660,7 +670,15 @@ mcp.setRequestHandler(CallToolRequestSchema, async (req) => {
   } catch (e) {
     return err(e instanceof Error ? e.message : String(e))
   }
-})
+}
+
+function createMcp() {
+  const server = makeServer()
+  server.setRequestHandler(ListToolsRequestSchema, listTools)
+  server.setRequestHandler(CallToolRequestSchema, callTool)
+  return server
+}
+const mcp = createMcp()
 
 // ── MQTT Client ──────────────────────────────────────────────────────────────
 
@@ -911,11 +929,20 @@ process.on('uncaughtException', (e) => {
   log(`Uncaught exception: ${e}`)
   process.exit(1)
 })
-process.stdin.on('end', shutdown)
+if (!hosting) process.stdin.on('end', shutdown)
 process.on('SIGTERM', shutdown)
 process.on('SIGINT', shutdown)
 
 // ── Start ────────────────────────────────────────────────────────────────────
 
-await mcp.connect(new StdioServerTransport())
+if (hosting && host && ownership) {
+  host.serve(STATE_DIR, clientId, async socket => {
+    const peer = createMcp()
+    socket.once('close', () => { void peer.close() })
+    await peer.connect(new StdioServerTransport(socket, socket))
+  })
+  log('Host socket: ' + join(STATE_DIR, 'inboxes', clientId + '.sock'))
+} else {
+  await mcp.connect(new StdioServerTransport())
+}
 log(`MCP ready — session "${SESSION_NAME}" (prefix: ${TOPIC_PREFIX})`)

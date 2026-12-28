@@ -68,7 +68,7 @@ test('a burst produces a leading and one trailing notice, without retries', asyn
   for (let i = 0; i < 6; i++) q.stored({ ...msg, content: String(i) }, fresh)
   expect(q.status.pending).toBe(true)
   await Bun.sleep(80)
-  expect(q.status).toEqual({ queued: 2, failures: 0, throttled: 0, pending: false })
+  expect(q.status).toEqual({ resume: false, resumeWarnings: 0, alreadyOwned: 0, queued: 2, failures: 0, throttled: 0, pending: false })
   q.close()
 })
 
