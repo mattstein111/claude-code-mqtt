@@ -46,12 +46,20 @@ const readOptional = (path: string | undefined) => {
   }
 }
 
+// Paths already reported unreadable, so a reconnect loop logs each once.
+const unreadable = new Set<string>()
+
 // Only reads files, so it is safe on the startup path and in the reconnect
 // handler. Renewal happens in the background (CertRenewer).
 export function readTls(config: TlsConfig, log: (msg: string) => void) {
   const files = { ca: readOptional(config.ca), cert: readOptional(config.cert), key: readOptional(config.key) }
   for (const [name, path] of Object.entries({ ca: config.ca, cert: config.cert, key: config.key })) {
-    if (path && !files[name as keyof typeof files]) log(`Cannot read ${name} file ${path}`)
+    if (!path) continue
+    if (files[name as keyof typeof files]) unreadable.delete(path)
+    else if (!unreadable.has(path)) {
+      unreadable.add(path)
+      log(`Cannot read ${name} file ${path}`)
+    }
   }
   return Object.fromEntries(Object.entries(files).filter(([, v]) => v)) as { ca?: Buffer, cert?: Buffer, key?: Buffer }
 }

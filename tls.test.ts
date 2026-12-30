@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from 'bun:test'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type TLSSocket } from 'node:tls'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -115,6 +115,20 @@ test('a failing command backs off, doubling up to the cap, and keeps the old fil
   // 50, 100, 200, 200 ms ... : 900 ms allows at most about six attempts, not hundreds.
   expect(readFileSync(runs, 'utf8').split('\n').filter(Boolean).length).toBeLessThanOrEqual(7)
   expect(readTls(config, () => {}).cert).toBeUndefined()
+})
+
+test('a missing file is logged once, and again only after it was readable', () => {
+  const cert = join(dir, 'flap', 'peer.crt')
+  const config = { cert, key: join(dir, 'client', 'peer.key') }
+  const logs: string[] = []
+  for (let i = 0; i < 3; i++) readTls(config, m => logs.push(m))
+  expect(logs).toEqual([`Cannot read cert file ${cert}`])
+  mkdirSync(join(dir, 'flap'))
+  writeFileSync(cert, readFileSync(join(dir, 'client', 'peer.crt')))
+  readTls(config, m => logs.push(m))
+  rmSync(cert)
+  readTls(config, m => logs.push(m))
+  expect(logs).toHaveLength(2)
 })
 
 test('a command that succeeds without renewing the certificate backs off too', async () => {
