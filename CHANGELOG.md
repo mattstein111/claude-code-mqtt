@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- TLS client certificates: `MQTT_CA_FILE`, `MQTT_CERT_FILE` and `MQTT_KEY_FILE`, reread on every reconnect, and an optional `MQTT_CERT_COMMAND` that renews the files in the background once two thirds of the certificate's lifetime has passed, backing off after a failure. `tools/mqtt-cert` issues client certificates from an existing CA or by having Vault PKI sign a locally made key; broker PKI stays with the broker.
+
 ## [0.6.1] - 2026-12-18
 
 ### Security
