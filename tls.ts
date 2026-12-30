@@ -104,13 +104,18 @@ export class CertRenewer {
     execFile('/bin/sh', ['-c', this.config.command!], { timeout: this.opts.timeout }, (err, _stdout, stderr) => {
       this.running = false
       if (this.stopped) return
-      if (!err) {
+      // A command that exits 0 but leaves the certificate missing or still due
+      // (say it writes elsewhere) counts as a failure, or it would rerun at once.
+      const failure = err ? stderr.toString().trim() || err.message
+        : needsRenewal(readOptional(this.config.cert)?.toString())
+          ? `${this.config.cert} is still missing or due after the command succeeded` : undefined
+      if (!failure) {
         this.failures = 0
         this.log('Client certificate renewed')
         return this.schedule()
       }
       const delay = Math.min(this.opts.minBackoff * 2 ** this.failures++, this.opts.maxBackoff)
-      this.log(`Client certificate renewal failed: ${stderr.toString().trim() || err.message}; retrying in ${Math.round(delay / 1000)}s`)
+      this.log(`Client certificate renewal failed: ${failure}; retrying in ${Math.round(delay / 1000)}s`)
       this.wait(delay, () => this.renew())
     })
   }

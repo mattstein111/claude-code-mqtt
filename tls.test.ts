@@ -117,6 +117,20 @@ test('a failing command backs off, doubling up to the cap, and keeps the old fil
   expect(readTls(config, () => {}).cert).toBeUndefined()
 })
 
+test('a command that succeeds without renewing the certificate backs off too', async () => {
+  const runs = join(dir, 'noop-runs')
+  const config = { cert: join(dir, 'elsewhere', 'peer.crt'), key: join(dir, 'elsewhere', 'peer.key'),
+    command: `echo x >> ${runs}` }
+  const logs: string[] = []
+  const renewer = new CertRenewer(config, m => logs.push(m), { minBackoff: 50, maxBackoff: 200, timeout: 5000 })
+  renewer.start()
+  await Bun.sleep(900)
+  renewer.stop()
+  expect(logs.some(l => l.includes('still missing or due after the command succeeded'))).toBe(true)
+  expect(logs).not.toContain('Client certificate renewed')
+  expect(readFileSync(runs, 'utf8').split('\n').filter(Boolean).length).toBeLessThanOrEqual(7)
+})
+
 test('mqtt.js presents the client certificate to a broker that requires one', async () => {
   const peers: unknown[] = []
   const server = createServer({
