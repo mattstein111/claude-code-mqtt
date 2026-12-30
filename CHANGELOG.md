@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- Optional Codex foreground inbox owner and private socket clients for a single named conversation. Set `MQTT_CODEX_RESUME=true` to request local daemon resume after queueing (#64).
+- Optional Codex foreground inbox owner and private socket clients for a single named conversation. Set `MQTT_CODEX_RESUME=true` to request local daemon resume after queueing (#64). A `--codex` process with `MQTT_CODEX_THREAD` set now takes a per-inbox lock, so a second process for the same inbox, such as another Desktop conversation, exits at startup. Before, it duplicated subscriptions and inbox writes. Give other conversations their own named inbox, or connect them through the host.
 - Opt-in live personal inbox notices for Codex via `MQTT_CODEX_THREAD`, `MQTT_CODEX_CLI` and `MQTT_CODEX_SENDERS` (#58). Check `status.queueWake` for dispatch counters. `MQTT_CODEX_ALLOW_UNVERIFIED` allows spoofable sender names to trigger model usage on legacy brokers. See [Codex setup](docs/codex.md).
 
 ## [0.7.0] - 2026-12-30
