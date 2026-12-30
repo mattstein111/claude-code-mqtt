@@ -61,6 +61,7 @@ export function parseEnvelope(raw: string) {
     && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(msg.sync)
     && Object.keys(msg).length === 2) return null
   return {
+    ...(typeof msg?.ts === 'string' && { sent: msg.ts }),
     sender: typeof msg?.sender === 'string' ? msg.sender : 'unknown',
     content: typeof msg?.content === 'string' ? msg.content : raw,
     correlationId: typeof msg?.correlation_id === 'string' ? msg.correlation_id : undefined,

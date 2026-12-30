@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Opt-in live personal inbox notices for Codex via `MQTT_CODEX_THREAD`, `MQTT_CODEX_CLI` and `MQTT_CODEX_SENDERS` (#58). Check `status.queueWake` for dispatch counters. `MQTT_CODEX_ALLOW_UNVERIFIED` allows spoofable sender names to trigger model usage on legacy brokers. See [Codex setup](docs/codex.md).
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
