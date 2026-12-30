@@ -2,11 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-30
 
 ### Added
 - Optional Codex foreground inbox owner and private socket clients for a single named conversation. Set `MQTT_CODEX_RESUME=true` to request local daemon resume after queueing (#64). A `--codex` process with `MQTT_CODEX_THREAD` set now takes a per-inbox lock, so a second process for the same inbox, such as another Desktop conversation, exits at startup. Before, it duplicated subscriptions and inbox writes. Give other conversations their own named inbox, or connect them through the host.
 - Opt-in live personal inbox notices for Codex via `MQTT_CODEX_THREAD`, `MQTT_CODEX_CLI` and `MQTT_CODEX_SENDERS` (#58). Check `status.queueWake` for dispatch counters. `MQTT_CODEX_ALLOW_UNVERIFIED` allows spoofable sender names to trigger model usage on legacy brokers. See [Codex setup](docs/codex.md).
+
+### Security
+- Upgraded `mqtt` from 5.18.0 to 5.18.1 (#62). It fixes [GHSA-2xf5-7hjp-m672](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-2xf5-7hjp-m672) (high, TLS through a SOCKS proxy) and [GHSA-vqph-33jr-fw49](https://github.com/mqttjs/MQTT.js/security/advisories/GHSA-vqph-33jr-fw49) (low, MQTT 5 topic aliases and reserved topic names). Neither affects the plugin, which connects with MQTT 3.1.1 and no proxy. It also closes the connection properly when `end()` runs before the CONNACK.
+
+### Changed
+- `@modelcontextprotocol/sdk` 1.32.3 (#63). Its changes are in the HTTP transports; the plugin uses stdio.
 
 ## [0.7.0] - 2026-12-30
 
