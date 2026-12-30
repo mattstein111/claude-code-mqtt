@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Opening a clone of this repo in Claude Code no longer shows a failed `mqtt` server. The plugin's server is now defined in `plugin.json`; the root `.mcp.json` was also loaded as project config, where `${CLAUDE_PLUGIN_ROOT}` is not set. To run from source, register the server once with `claude mcp add mqtt -- bun server.ts` (#71).
+
 ## [0.8.0] - 2026-12-30
 
 ### Added
