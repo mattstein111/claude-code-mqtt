@@ -175,6 +175,7 @@ MQTT_PASSWORD=your_pass
 git clone https://github.com/mattstein111/claude-code-mqtt.git
 cd claude-code-mqtt
 bun install
+claude mcp add mqtt -- bun server.ts   # registers the server for this directory only
 ```
 
 Run from source using the dev channels flag:
