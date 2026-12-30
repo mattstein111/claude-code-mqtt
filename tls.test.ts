@@ -131,6 +131,25 @@ test('a missing file is logged once, and again only after it was readable', () =
   expect(logs).toHaveLength(2)
 })
 
+test('a certificate and key that do not match are left out, so the previous pair stays', () => {
+  const pair = join(dir, 'pair')
+  run('client', join(dir, 'other'), 'peer', '--local', join(dir, 'ca'))
+  mkdirSync(pair)
+  writeFileSync(join(pair, 'peer.crt'), readFileSync(join(dir, 'client', 'peer.crt')))
+  writeFileSync(join(pair, 'peer.key'), readFileSync(join(dir, 'other', 'peer.key')))
+  const config = { cert: join(pair, 'peer.crt'), key: join(pair, 'peer.key') }
+  const logs: string[] = []
+  const options = { cert: Buffer.from('previous'), key: Buffer.from('previous') }
+  Object.assign(options, readTls(config, m => logs.push(m)))
+  readTls(config, m => logs.push(m))
+  expect(options.cert.toString()).toBe('previous')
+  expect(options.key.toString()).toBe('previous')
+  expect(logs).toHaveLength(1)
+  expect(logs[0]).toContain('do not match')
+  writeFileSync(join(pair, 'peer.crt'), readFileSync(join(dir, 'other', 'peer.crt')))
+  expect(readTls(config, () => {}).cert?.toString()).toContain('BEGIN CERTIFICATE')
+})
+
 test('a command that succeeds without renewing the certificate backs off too', async () => {
   const runs = join(dir, 'noop-runs')
   const config = { cert: join(dir, 'elsewhere', 'peer.crt'), key: join(dir, 'elsewhere', 'peer.key'),

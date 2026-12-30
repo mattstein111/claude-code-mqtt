@@ -1,5 +1,5 @@
 import { execFile } from 'child_process'
-import { X509Certificate } from 'crypto'
+import { createPrivateKey, X509Certificate } from 'crypto'
 import { readFileSync } from 'fs'
 
 export interface TlsConfig {
@@ -61,7 +61,25 @@ export function readTls(config: TlsConfig, log: (msg: string) => void) {
       log(`Cannot read ${name} file ${path}`)
     }
   }
+  // A renewal replaces the two files one after the other. Caught between them,
+  // the pair doesn't match: leave both out, so a reconnect keeps the previous
+  // pair (Object.assign) and the next one picks up the new pair.
+  if (files.cert && files.key && !keyMatches(files.cert, files.key)) {
+    const note = `${config.cert} and ${config.key} do not match`
+    if (!unreadable.has(note)) log(`${note}; keeping the previous pair`)
+    unreadable.add(note)
+    delete files.cert
+    delete files.key
+  } else if (config.cert) unreadable.delete(`${config.cert} and ${config.key} do not match`)
   return Object.fromEntries(Object.entries(files).filter(([, v]) => v)) as { ca?: Buffer, cert?: Buffer, key?: Buffer }
+}
+
+function keyMatches(cert: Buffer, key: Buffer) {
+  try {
+    return new X509Certificate(cert).checkPrivateKey(createPrivateKey(key))
+  } catch {
+    return false
+  }
 }
 
 // setTimeout overflows past about 24.8 days; longer waits re-check daily.

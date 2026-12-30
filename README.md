@@ -332,6 +332,7 @@ The script needs OpenSSL 1.1.1 or later, and for Vault mode the `vault` CLI (wit
 **Using a TLS broker?**
 - Set `MQTT_BROKER_URL=mqtts://broker.example.com:8883`, plus `MQTT_CA_FILE` for a private CA. See [TLS and client certificates](#tls-and-client-certificates).
 - `Cannot read cert file` or a TLS handshake error in stderr: check the paths, and that the certificate's common name equals `SESSION_NAME`.
+- `... do not match; keeping the previous pair`: `MQTT_CERT_FILE` and `MQTT_KEY_FILE` come from different issuances. During a renewal this lasts only a moment; if it persists, point both at the same run's output.
 
 ## Security considerations
 
